@@ -42,6 +42,7 @@ zou/libpq/api.mojo          `libpq()`: lazily-initialized process-global handle
 zou/libpq/{connection,exec,result}.mojo   one free function per C API; the only code that calls C
         ↓
 zou/placeholder.mojo        `ParsedSql`: rewrites placeholders to $N, maps error offsets back
+zou/notice.mojo             `NoticeHandler`: owns the user's notice handler and its C callback
 zou/result.mojo             `RawResult`: owns a PGresult; decodes values by column OID
 zou/inner_connection.mojo   `InnerConnection`: owns the PGconn
 zou/raw_statement.mojo      `RawStatement`: SQL, parameters, and the server-side statement's name
@@ -64,11 +65,15 @@ To add a libpq function: its field and loading in `handle.mojo`, a wrapper in th
 - **COPY only runs through `copy_in()` and `copy_out()`.** Everything else refuses it and brings the connection back to idle. The server's COPY state must be ended before `PQgetResult` makes progress: until then it returns the same status forever. `discard_results()` takes care of that.
 - **Parameters and COPY share `_append_value`** (`zou/types/encode.mojo`), so that a value is written the same way in both.
 
+- **psycopg placeholders are opt-in per connection**, because `%` is also the modulo operator. The style is part of the statement cache's key. `ParsedSql.error` holds mistakes in them; `Connection` raises it before sending anything.
+
 ### Resource ownership
 
 `InnerConnection` and `RawStatement` opt out of implicit destruction (`not Deinitable else "..."`), so the compiler forces an explicit `close()`/`finalize()`. Don't turn these into regular destructors.
 
 A type holding a raw C pointer derived from another Mojo value must carry that value's origin or shared ownership. Mojo destroys a value after its last visible use, not at the end of the scope. This is not transitive: `RowStream[origin_of(tx)]` keeps `tx` alive but not the connection `tx` points to, so name both, as in `origin_of(self, self.conn[])`.
+
+libpq holds a raw pointer to the notice handler, which is on the heap so that moving the connection doesn't invalidate it. It is destroyed only after `PQfinish`, or after another one is set. Origins can't express that, so `NoticeHandler` refuses closures that capture references, by reflection on their fields.
 
 A context manager's `__exit__` for errors must be `__exit__[E: AnyType](mut self, error: E) -> Bool`. With another bound on `E`, the compiler silently calls the `__exit__` without an argument instead.
 

@@ -305,7 +305,7 @@ struct Statement[conn: MutOrigin](Movable):
         """Returns the index of the parameter with the specified name.
 
         Args:
-            name: The name of the parameter, including its colon, e.g. `:id`.
+            name: The name of the parameter, including its colon if it was written `:id`.
 
         Returns:
             The 1-based index of the parameter, or None if there is none with the name.
@@ -313,7 +313,7 @@ struct Statement[conn: MutOrigin](Movable):
         return self.stmt.parsed.parameter_index(name)
 
     def parameter_name(self, index: UInt) -> Optional[String]:
-        """Returns the name of a parameter, including its colon.
+        """Returns the name of a parameter, including the colon of `:name`.
 
         The reverse of `parameter_index`.
 

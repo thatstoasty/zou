@@ -86,6 +86,8 @@ struct libpq_handle(Movable):
     """Cached `PQlibVersion`."""
     var _PQdb: _DLCallable[Optional[ImmExternalPointer[c_char]], ImmUntrackedOrigin]
     """Cached `PQdb`."""
+    var _PQsetNoticeReceiver: _DLCallable[Optional[MutExternalPointer[NoneType]], ImmUntrackedOrigin]
+    """Cached `PQsetNoticeReceiver`."""
     var _PQexec: _DLCallable[Optional[MutExternalPointer[PGresult]], ImmUntrackedOrigin]
     """Cached `PQexec`."""
     var _PQexecParams: _DLCallable[Optional[MutExternalPointer[PGresult]], ImmUntrackedOrigin]
@@ -161,6 +163,9 @@ struct libpq_handle(Movable):
             self._PQserverVersion = _resolve[c_int](self.lib, "PQserverVersion")
             self._PQlibVersion = _resolve[c_int](self.lib, "PQlibVersion")
             self._PQdb = _resolve[Optional[ImmExternalPointer[c_char]]](self.lib, "PQdb")
+            self._PQsetNoticeReceiver = _resolve[Optional[MutExternalPointer[NoneType]]](
+                self.lib, "PQsetNoticeReceiver"
+            )
             self._PQexec = _resolve[Optional[MutExternalPointer[PGresult]]](self.lib, "PQexec")
             self._PQexecParams = _resolve[Optional[MutExternalPointer[PGresult]]](self.lib, "PQexecParams")
             self._PQprepare = _resolve[Optional[MutExternalPointer[PGresult]]](self.lib, "PQprepare")

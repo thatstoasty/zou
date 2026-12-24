@@ -110,3 +110,21 @@ def PQdb(
         The name, owned by the connection.
     """
     return libpq()._PQdb(conn)
+
+
+def PQsetNoticeReceiver(
+    conn: MutPointer[PGconn, _],
+    proc: Optional[MutExternalPointer[NoneType]],
+    arg: Optional[MutExternalPointer[NoneType]],
+) -> Optional[MutExternalPointer[NoneType]]:
+    """Sets the function that libpq calls with notices and warnings. The default one prints them to stderr.
+
+    Args:
+        conn: The connection.
+        proc: The address of a C function `void (void *arg, const PGresult *res)`, or NULL to change nothing.
+        arg: What to pass to it as its first argument.
+
+    Returns:
+        The address of the previous function.
+    """
+    return libpq()._PQsetNoticeReceiver(conn, proc, arg)

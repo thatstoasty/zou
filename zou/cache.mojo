@@ -1,5 +1,6 @@
 """Prepared statement cache used by `Connection.prepare_cached()`."""
 from zou.inner_connection import InnerConnection
+from zou.placeholder import PlaceholderStyle
 from zou.raw_statement import RawStatement
 
 
@@ -93,18 +94,19 @@ struct StatementCache(not Deinitable else "StatementCache must be explicitly des
         """
         return len(self.entries)
 
-    def find(self, key: StringSpan) -> Optional[Int]:
+    def find(self, key: StringSpan, style: PlaceholderStyle) -> Optional[Int]:
         """Returns the position of the cached statement for `key`, if there is one.
 
         Args:
             key: The trimmed SQL text to look up.
+            style: How its placeholders are written, which can change what the text means.
 
         Returns:
             The entry's index, or `None` on a cache miss.
         """
         # Search from the back: recently used statements are the most likely to be reused.
         for i in reversed(range(len(self.entries))):
-            if self.entries[i].key == key:
+            if self.entries[i].key == key and self.entries[i].stmt.parsed.style == style:
                 return i
         return None
 
@@ -138,7 +140,7 @@ struct StatementCache(not Deinitable else "StatementCache must be explicitly des
         stmt.clear_bindings()
 
         for i in range(len(self.entries)):
-            if self.entries[i].key == key:
+            if self.entries[i].key == key and self.entries[i].stmt.parsed.style == stmt.parsed.style:
                 self.entries.pop(i).finalize(conn)
                 break
 

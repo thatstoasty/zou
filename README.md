@@ -10,13 +10,14 @@
 ## Features
 
 - **Prepared Statements**: Prepare SQL once, execute it many times, with an optional statement cache
-- **Parameter Binding**: Positional (`$1`, `?1`) and named (`:name`) parameters
+- **Parameter Binding**: Positional (`$1`, `?1`) and named (`:name`) parameters, or psycopg's `%s` and `%(name)s`
 - **Type-Safe Queries**: Retrieve data with type-checked column access
 - **Row Mapping**: Transform rows into your own structs, with a function or by reflection
 - **Streaming**: Read results larger than memory, a chunk of rows at a time
 - **COPY**: Load and export rows in bulk
 - **Transactions**: Isolation levels, read-only and deferrable transactions
 - **Savepoints**: Nested savepoints for fine-grained rollback control
+- **Notices**: Handle the server's notices and warnings
 - **Structured Errors**: SQLSTATE codes, constraint names, and the offset of a mistake in your SQL
 
 What is planned but not there yet, such as `LISTEN`/`NOTIFY`, is in [FUTURE.md](FUTURE.md).
@@ -160,6 +161,26 @@ def main() raises:
 A bare `?` is not a placeholder, because Postgres uses it as an operator (`jsonb ? 'key'`). Placeholders inside string literals, quoted identifiers and comments are left alone, and so are `::` casts and array slices.
 
 The server works out each parameter's type from its context. Where there is none, it assumes `text`; add a cast to choose another type: `SELECT $1::int`.
+
+#### Placeholders from psycopg
+
+SQL written for psycopg can keep its placeholders. Turn them on for a connection:
+
+```mojo
+from zou import Connection, PlaceholderStyle
+
+def main() raises:
+    var db = Connection.open()
+    db.set_placeholder_style(PlaceholderStyle.pyformat)
+    print(db.one_column[Int]("SELECT %s::int + %s::int", (1, 2)))
+    print(db.one_column[Int]("SELECT %(n)s::int %% 3", {"n": 5}))
+```
+
+- The key of `%(n)s` is `"n"`, whereas that of `:n` is `":n"`.
+- In a statement with placeholders, write a literal `%` as `%%`, also inside string literals. In any other statement `%` is an ordinary character.
+- Unlike in psycopg, a `%s` inside a string literal is not a placeholder. That includes `'%s'` written with quotes by mistake.
+- `:name` and `?1` are not placeholders in this style, and `%s`, `%(name)s` and `$1` can't be mixed in one statement.
+- `execute_batch()` takes no parameters, so it sends its SQL as it is.
 
 ### Transforming Rows
 
@@ -390,6 +411,31 @@ def main() raises:
 
 Committing a transaction in which a statement failed raises `rolled_back`, because Postgres rolls it back instead and reports success.
 
+### Handling Notices
+
+The server sends notices and warnings along with its results, e.g. from `RAISE NOTICE` or `DROP TABLE IF EXISTS`. They are printed to stderr unless you register a handler:
+
+```mojo
+from std.memory import ArcPointer
+from zou import Connection, Notice
+
+def main() raises:
+    var db = Connection.open()
+    var messages = ArcPointer(List[String]())
+
+    def keep(notice: Notice) {var messages}:
+        messages[].append(String(notice))
+
+    db.register_notice_handler(keep)
+    db.execute_batch("DROP TABLE IF EXISTS nothing_here")
+    print(messages[])  # [NOTICE: table "nothing_here" does not exist, skipping]
+
+    db.silence_notices()  # Ignore them,
+    db.clear_notice_handler()  # or print them to stderr again.
+```
+
+A handler can't raise and must not use the connection. A closure must own what it captures (`{var x}`), so share state through an `ArcPointer`; capturing a reference is a compile error.
+
 ### Cached Statements
 
 `prepare` costs two round trips to the server. `prepare_cached` keeps the prepared statement for the next call with the same SQL, in a least-recently-used cache on the connection:
@@ -473,7 +519,7 @@ Change the imports from `slight` to `zou`, and `Connection.open_in_memory()` to 
 
 | | slight | zou |
 |---|---|---|
-| Bare `?`, `@name`, `$name` placeholders | Supported | Use `$1`, `?1` or `:name` |
+| Bare `?`, `@name`, `$name` placeholders | Supported | Use `$1`, `?1` or `:name`, or [psycopg's placeholders](#placeholders-from-psycopg) |
 | Inserted row IDs | `last_insert_row_id()`, `stmt.insert()` | `one_column[Int64]("INSERT ... RETURNING id")` |
 | Transaction modes | `TransactionBehavior.immediate` etc. | `IsolationLevel`, `read_only`, `deferrable` |
 | An error inside a transaction | You can carry on | The transaction must be rolled back, or the savepoint around the failure |

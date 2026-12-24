@@ -11,7 +11,50 @@ a jsonb operator. Text inside string literals, quoted identifiers, dollar quotes
 rewritten, and neither are `::` casts, `:=`, nor array slices such as `a[1:n]`.
 
 The scanner assumes `standard_conforming_strings` is on, which has been the default since Postgres 9.1.
+
+With `PlaceholderStyle.pyformat`, the placeholders are those of psycopg instead:
+
+| Written | Sent |
+|---|---|
+| `%s` | `$N`, a new number each time |
+| `%(name)s` | `$N`, the same number for the same name |
+| `%%` | `%`, also inside literals and quoted identifiers |
+
+`%b` and `%t` mean the same as `%s`. As in psycopg, `%` is only special in a statement that has placeholders; any
+other statement is sent as it is. A `%s` inside a literal is not a placeholder.
 """
+
+
+enum PlaceholderStyle(Equatable, ImplicitlyCopyable):
+    """How parameters are written in SQL."""
+
+    case native
+    """`$1`, `?1` and `:name`."""
+    case pyformat
+    """`%s` and `%(name)s`, as in psycopg. `$1` works too, but not in the same statement."""
+
+    def __eq__(self, other: Self) -> Bool:
+        """Compares two styles.
+
+        Args:
+            other: The style to compare with.
+
+        Returns:
+            True if they are the same.
+        """
+        match self:
+            case .native:
+                match other:
+                    case .native:
+                        return True
+                    case _:
+                        return False
+            case .pyformat:
+                match other:
+                    case .pyformat:
+                        return True
+                    case _:
+                        return False
 
 
 comptime MAX_PARAMETERS = 65535
@@ -20,12 +63,32 @@ comptime MAX_PARAMETERS = 65535
 
 @fieldwise_init
 struct _Edit(Copyable):
-    """One placeholder that was replaced, as byte ranges in the original and rewritten SQL."""
+    """One placeholder or `%%` that was replaced, as byte ranges in the original and rewritten SQL."""
 
     var original_start: Int
     var original_end: Int
     var rewritten_start: Int
     var rewritten_end: Int
+
+
+@fieldwise_init
+struct _Replacement(Copyable):
+    """Something to replace when the scan is done."""
+
+    var start: Int
+    var end: Int
+    var number: Int
+    """The parameter's number, or 0 to put a `%` there."""
+
+
+@fieldwise_init
+struct PlaceholderError(Copyable):
+    """A mistake in the placeholders."""
+
+    var message: String
+    """What is wrong."""
+    var offset: Int
+    """Where, as a byte offset into the SQL."""
 
 
 struct ParsedSql(Copyable):
@@ -38,7 +101,7 @@ struct ParsedSql(Copyable):
     var parameter_count: Int
     """The highest parameter number used."""
     var names: List[Optional[String]]
-    """The name of each parameter including its colon, or None for one that is only used by number."""
+    """The name of each parameter, including the colon of `:name`, or None for one that is only used by number."""
     var has_statement: Bool
     """Whether there is anything besides whitespace, comments and semicolons."""
     var has_text_after_semicolon: Bool
@@ -47,15 +110,22 @@ struct ParsedSql(Copyable):
     This does not prove that there are several statements: a `BEGIN ATOMIC ... END` function body
     contains semicolons too.
     """
+    var style: PlaceholderStyle
+    """How the placeholders are written."""
+    var error: Optional[PlaceholderError]
+    """The first mistake in the placeholders, if any. The statement must not be run then."""
     var _edits: List[_Edit]
     """The replaced placeholders, in order."""
 
-    def __init__(out self, var sql: String):
+    def __init__(out self, var sql: String, style: PlaceholderStyle = PlaceholderStyle.native):
         """Scans `sql` and rewrites its placeholders.
 
         Args:
             sql: The SQL to scan.
+            style: How the placeholders are written.
         """
+        self.style = style
+        self.error = None
         self.parameter_count = 0
         self.names = List[Optional[String]]()
         self.has_statement = False
@@ -64,8 +134,9 @@ struct ParsedSql(Copyable):
         self.sql = String()
         self.original = String()
 
-        var out = List[Byte]()
-        var copied = 0  # Everything in the original before this offset has been written to `out`.
+        var replacements = List[_Replacement]()
+        var pyformat = style == PlaceholderStyle.pyformat
+        var kinds = _PlaceholderKinds()
         var brackets = 0
         var seen_semicolon = False
         var i = 0
@@ -93,19 +164,46 @@ struct ParsedSql(Copyable):
 
             var number = 0  # Set when a placeholder that has to be rewritten ends at `end`.
             var end = i + 1
+            var is_quoted = False
             if c == _b["'"]() or c == _b['"']():
                 end = _skip_quoted(s, i, backslash_escapes=False)
+                is_quoted = True
             elif c == _b["$"]():
                 if _is_digit(_at(s, i + 1)):
                     end = _skip_digits(s, i + 1)
                     self._use_number(_parse_number(s, i + 1, end))
+                    if kinds.dollar < 0:
+                        kinds.dollar = i
                 else:
                     end = _skip_dollar_quoted(s, i)
-            elif c == _b["?"]() and _is_digit(_at(s, i + 1)):
+                    is_quoted = end > i + 1
+            elif pyformat and c == _b["%"]():
+                if _at(s, i + 1) == _b["%"]():
+                    end = i + 2
+                    replacements.append(_Replacement(i, end, 0))
+                elif _at(s, i + 1) == _b["("]():
+                    var close = i + 2
+                    while close < n and s[close] != _b[")"]():
+                        close += 1
+                    if close == i + 2 or not _is_format(_at(s, close + 1)):
+                        kinds.stray = i if kinds.stray < 0 else kinds.stray
+                    else:
+                        end = close + 2
+                        number = self._use_name(String(unsafe_from_utf8=s[i + 2 : close]))
+                        kinds.named = i if kinds.named < 0 else kinds.named
+                elif _is_format(_at(s, i + 1)):
+                    end = i + 2
+                    self.parameter_count += 1
+                    self.names.append(None)
+                    number = self.parameter_count
+                    kinds.positional = i if kinds.positional < 0 else kinds.positional
+                else:
+                    kinds.stray = i if kinds.stray < 0 else kinds.stray
+            elif not pyformat and c == _b["?"]() and _is_digit(_at(s, i + 1)):
                 end = _skip_digits(s, i + 1)
                 number = _parse_number(s, i + 1, end)
                 self._use_number(number)
-            elif c == _b[":"]():
+            elif not pyformat and c == _b[":"]():
                 var next = _at(s, i + 1)
                 if next == _b[":"]() or next == _b["="]():
                     end = i + 2
@@ -117,6 +215,7 @@ struct ParsedSql(Copyable):
                 # E'...' is the only literal in which a backslash can escape the closing quote.
                 if end == i + 1 and (c == _b["e"]() or c == _b["E"]()) and _at(s, end) == _b["'"]():
                     end = _skip_quoted(s, end, backslash_escapes=True)
+                    is_quoted = True
             elif _is_digit(c):
                 end = _skip_ident(s, i)
             elif c == _b["["]():
@@ -125,16 +224,36 @@ struct ParsedSql(Copyable):
                 brackets -= 1
 
             if number > 0:
-                out.extend(s[copied:i])
-                var start = len(out)
-                out.extend(String("$", number).as_bytes())
-                self._edits.append(_Edit(i, end, start, len(out)))
-                copied = end
+                replacements.append(_Replacement(i, end, number))
+            elif pyformat and is_quoted:
+                while i + 1 < end:
+                    if s[i] == _b["%"]() and s[i + 1] == _b["%"]():
+                        replacements.append(_Replacement(i, i + 2, 0))
+                        i += 1
+                    i += 1
             i = end
 
-        if len(self._edits) == 0:
+        if pyformat:
+            if kinds.positional < 0 and kinds.named < 0:
+                # Without placeholders, `%` is an ordinary character.
+                replacements.clear()
+            else:
+                self.error = kinds.error()
+
+        if len(replacements) == 0:
             self.sql = sql.copy()
         else:
+            var out = List[Byte](capacity=n)
+            var copied = 0  # Everything in the original before this offset has been written to `out`.
+            for r in replacements:
+                out.extend(s[copied : r.start])
+                var start = len(out)
+                if r.number > 0:
+                    out.extend(String("$", r.number).as_bytes())
+                else:
+                    out.append(_b["%"]())
+                self._edits.append(_Edit(r.start, r.end, start, len(out)))
+                copied = r.end
             out.extend(s[copied:n])
             self.sql = String(unsafe_from_utf8=out)
         self.original = sql^
@@ -165,7 +284,7 @@ struct ParsedSql(Copyable):
         """Returns the number of the parameter with the given name.
 
         Args:
-            name: The name, including its colon.
+            name: The name, including its colon if it was written `:name`.
 
         Returns:
             The 1-based parameter number, or None if the SQL does not use the name.
@@ -217,6 +336,38 @@ struct ParsedSql(Copyable):
         self.parameter_count += 1
         self.names.append(name^)
         return self.parameter_count
+
+
+struct _PlaceholderKinds:
+    """Where each kind of placeholder first appears in SQL with pyformat placeholders, or -1."""
+
+    var positional: Int
+    var named: Int
+    var dollar: Int
+    var stray: Int
+    """A `%` that is neither a placeholder nor doubled."""
+
+    def __init__(out self):
+        self.positional = -1
+        self.named = -1
+        self.dollar = -1
+        self.stray = -1
+
+    def error(self) -> Optional[PlaceholderError]:
+        """Returns what is wrong with the placeholders of a statement that has some."""
+        if self.stray >= 0:
+            return PlaceholderError("expected %s or %(name)s; write a literal % as %%", self.stray)
+        if self.positional >= 0 and self.named >= 0:
+            return PlaceholderError("%s and %(name)s can't be mixed", max(self.positional, self.named))
+        if self.dollar >= 0:
+            return PlaceholderError("$1 and pyformat placeholders can't be mixed", self.dollar)
+        return None
+
+
+@always_inline
+def _is_format(c: Byte) -> Bool:
+    # Psycopg uses the other two to choose between the text and binary format. zou goes by the value's type.
+    return c == _b["s"]() or c == _b["b"]() or c == _b["t"]()
 
 
 @always_inline

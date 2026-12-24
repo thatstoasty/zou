@@ -7,7 +7,9 @@ from zou.connection import Connection
 from zou.copy import CopyIn, CopyOut, CopyRow
 from zou.enums import DataType
 from zou.error import PostgresError, ZouError
+from zou.notice import Notice
 from zou.params import Params
+from zou.placeholder import PlaceholderStyle
 from zou.result import Column
 from zou.row import MappedRows, Row, RowIndex, Rows
 from zou.sqlstate import SqlState

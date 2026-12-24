@@ -1,6 +1,6 @@
 from harness import run_suite
 from std.testing import TestSuite, assert_equal, assert_false, assert_true
-from zou.placeholder import ParsedSql
+from zou.placeholder import ParsedSql, PlaceholderStyle
 
 
 def check(sql: String, expected: String, count: Int) raises:
@@ -99,6 +99,66 @@ def test_original_offset() raises:
     assert_equal(parsed.original_offset(9), 7)  # inside $1
     # `oops` is character 21 of the rewritten SQL, and é is two bytes.
     assert_equal(parsed.original_offset(21), parsed.original.find("oops").value())
+
+
+def check_pyformat(sql: String, expected: String, count: Int) raises:
+    var parsed = ParsedSql(sql, PlaceholderStyle.pyformat)
+    assert_false(parsed.error)
+    assert_equal(parsed.sql, expected)
+    assert_equal(parsed.parameter_count, count)
+
+
+def pyformat_error(sql: String, message: String, offset: Int) raises:
+    var parsed = ParsedSql(sql, PlaceholderStyle.pyformat)
+    assert_true(parsed.error, sql)
+    assert_true(message in parsed.error.value().message, parsed.error.value().message)
+    assert_equal(parsed.error.value().offset, offset)
+
+
+def test_pyformat() raises:
+    check_pyformat("VALUES (%s, %s)", "VALUES ($1, $2)", 2)
+    check_pyformat("VALUES (%(a)s, %(b c)s, %(a)s)", "VALUES ($1, $2, $1)", 2)
+    check_pyformat("SELECT %b, %t, %s::int", "SELECT $1, $2, $3::int", 3)
+    check_pyformat("SELECT %s%s", "SELECT $1$2", 2)
+    # These placeholders belong to the other style.
+    check_pyformat("SELECT a[1:n], :x, ?1", "SELECT a[1:n], :x, ?1", 0)
+    check_pyformat("SELECT $2", "SELECT $2", 2)
+    # And the other way around.
+    unchanged("SELECT a %s, %(b)s, 5 %% 2, '%%'")
+    var parsed = ParsedSql("SELECT %(a)s, %(größe)s", PlaceholderStyle.pyformat)
+    assert_equal(parsed.parameter_index("größe").value(), 2)
+    assert_false(parsed.parameter_index(":a"))
+
+
+def test_pyformat_percent_signs() raises:
+    # With placeholders, `%%` is a percent sign everywhere, as in psycopg.
+    check_pyformat("SELECT %s %% 2, a %%s", "SELECT $1 % 2, a %s", 1)
+    check_pyformat("SELECT 'a%%', '%%%%', E'\\'%%', $$%%$$ AS \"%%\", %s", "SELECT 'a%', '%%', E'\\'%', $$%$$ AS \"%\", $1", 1)
+    # A `%` alone in a literal does no harm. A `%s` there is not a placeholder.
+    check_pyformat("SELECT 'a%', '%s', %s", "SELECT 'a%', '%s', $1", 1)
+    check_pyformat("SELECT %s -- %s 100%%\n/* % */", "SELECT $1 -- %s 100%%\n/* % */", 1)
+    # Without placeholders, nothing is special.
+    check_pyformat("SELECT 5 % 2, 'a%%', 5 %% 2", "SELECT 5 % 2, 'a%%', 5 %% 2", 0)
+
+
+def test_pyformat_errors() raises:
+    pyformat_error("SELECT %s, 5 % 2", "literal %", 13)
+    pyformat_error("SELECT 'é', %d, %s", "literal %", 13)
+    pyformat_error("SELECT %s, %(a)d", "literal %", 11)
+    pyformat_error("SELECT %s, %()s", "literal %", 11)
+    pyformat_error("SELECT %s, %(a", "literal %", 11)
+    pyformat_error("SELECT %s %", "literal %", 10)
+    pyformat_error("SELECT %s, %(a)s", "can't be mixed", 11)
+    pyformat_error("SELECT %s, $1", "can't be mixed", 11)
+
+
+def test_pyformat_offsets() raises:
+    var sql = String("SELECT 'é%%%%', %(first)s, %(b)s, oops")
+    var parsed = ParsedSql(sql, PlaceholderStyle.pyformat)
+    assert_equal(parsed.sql, "SELECT 'é%%', $1, $2, oops")
+    # The server counts characters from 1.
+    assert_equal(parsed.original_offset(23), sql.find("oops").value())
+    assert_equal(parsed.original_offset(15), sql.find("%(first)s").value())
 
 
 def main() raises:

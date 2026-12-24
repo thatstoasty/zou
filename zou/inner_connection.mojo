@@ -2,7 +2,15 @@
 from std.ffi import c_char, c_int
 from zou.enums import DataType
 from zou.error import PostgresError
-from zou.libpq.connection import PQconnectdbParams, PQdb, PQfinish, PQserverVersion, PQstatus, PQtransactionStatus
+from zou.libpq.connection import (
+    PQconnectdbParams,
+    PQdb,
+    PQfinish,
+    PQserverVersion,
+    PQsetNoticeReceiver,
+    PQstatus,
+    PQtransactionStatus,
+)
 from zou.libpq.exec import (
     PQclosePrepared,
     PQdescribePrepared,
@@ -35,6 +43,7 @@ from zou.libpq.types import (
     PGconn,
     PGresult,
 )
+from zou.notice import NoticeHandler
 from zou.result import RawResult
 from zou.sqlstate import SqlState
 from zou.types.encode import _append_value
@@ -125,6 +134,11 @@ struct InnerConnection(not Deinitable else "InnerConnection must be explicitly d
     var interruptions: Int
     """How often `interrupt()` has cut a command short. A stream compares it to notice that its rows are gone."""
 
+    var _notice_handler: Optional[NoticeHandler]
+    """The user's notice handler, if there is one. libpq has a pointer into it."""
+    var _default_receiver: Optional[MutExternalPointer[NoneType]]
+    """libpq's own notice receiver, which prints to stderr."""
+
     def __init__(out self, var conninfo: String) raises PostgresError:
         """Connects to a server.
 
@@ -156,10 +170,28 @@ struct InnerConnection(not Deinitable else "InnerConnection must be explicitly d
         self._statement_counter = 0
         self._pending_close = List[String]()
         self.interruptions = 0
+        self._notice_handler = None
+        self._default_receiver = PQsetNoticeReceiver(ptr, None, None)
 
     def close(deinit self):
         """Closes the connection."""
         PQfinish(self._ptr)
+        # Only now is libpq done with it. A result that outlives the connection still has a pointer to it, but only
+        # uses it to complain about row and column numbers that are out of range, which zou checks first.
+        _ = self._notice_handler^
+
+    def set_notice_handler(mut self, var handler: Optional[NoticeHandler]):
+        """Replaces the function that receives notices.
+
+        Args:
+            handler: The handler, or None to print them to stderr.
+        """
+        if handler:
+            _ = PQsetNoticeReceiver(self._ptr, handler.value()._receiver, handler.value()._handler)
+        else:
+            _ = PQsetNoticeReceiver(self._ptr, self._default_receiver, None)
+        # Destroys the previous one, which libpq no longer refers to.
+        self._notice_handler = handler^
 
     def transaction_status(self) -> c_int:
         """Returns the transaction status.

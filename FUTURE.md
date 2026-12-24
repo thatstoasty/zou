@@ -14,8 +14,6 @@ Features left out of the first version, written so that Claude (or anyone) can t
 
 | ID | Feature | Size | Priority | Depends on |
 |---|---|---|---|---|
-| [placeholders-psycopg](#placeholders-psycopg) | `%s` and `%(name)s` placeholders | S | High | |
-| [notices](#notices) | Handle notices and warnings | S | High | |
 | [types-datetime-uuid-json](#types-datetime-uuid-json) | Date, time, uuid and json types | M | High | |
 | [cancel](#cancel) | Cancel a running query | M | Medium | |
 | [arrays](#arrays) | Array parameters and columns | M | Medium | |
@@ -35,33 +33,6 @@ Features left out of the first version, written so that Claude (or anyone) can t
 | [benchmarks](#benchmarks) | Benchmark suite | S | Low | |
 
 ---
-
-## placeholders-psycopg
-
-- **Goal**: accept psycopg's `%s` and `%(name)s`, so SQL written for Python runs unchanged.
-- **API**: **Decide** between always on and opt-in. `%` is also the modulo operator, and psycopg requires writing it as `%%` once parameters are passed. Always-on would change the meaning of existing SQL such as `a %s` or `LIKE '%s'`. Suggested: opt-in per connection, `db.set_placeholder_style(PlaceholderStyle.pyformat)`.
-- **libpq**: none.
-- **Touches**: `zou/placeholder.mojo` (`ParsedSql`), `zou/connection.mojo`, `zou/cache.mojo` (the style must be part of the key if it can change).
-- **Pitfalls**:
-  - psycopg replaces `%s` inside string literals too; zou's scanner skips literals. Keep skipping them and document it.
-  - `%%` must become `%`, which needs an `_Edit`, so that `original_offset` keeps mapping error positions correctly.
-  - Each `%s` is a new number, whereas a repeated `%(name)s` reuses one.
-  - `{":name": ...}` includes the colon today. Choose what the key is for `%(name)s`; psycopg users expect `"name"`.
-  - Mixing styles in one statement should be an error.
-- **Tests**: `test/test_placeholder.mojo`: both forms, `%%`, modulo when opted out, literals, comments, offsets with multibyte text.
-
-## notices
-
-- **Goal**: let programs see `NOTICE` and `WARNING` messages. Today libpq prints them to stderr.
-- **API**: `db.set_notice_handler(handler)` where the handler receives a `PostgresError`-like value; `None` silences them.
-- **libpq**: `PQsetNoticeReceiver`, `PQresultErrorField` (bound).
-- **Touches**: `zou/libpq/handle.mojo`, `zou/libpq/connection.mojo`, `zou/inner_connection.mojo`, `zou/error.mojo` (`PostgresError.from_result` already reads every field).
-- **Pitfalls**:
-  - The receiver is a C callback with a `void*` argument. It must point at something with a stable address, and `Connection` is movable, so heap-allocate the state.
-  - The callback can't raise, and must not call libpq on the same connection.
-  - libpq frees the result passed to the callback; copy what you keep.
-  - See `slight/hooks.mojo` for how the sister package passes Mojo callbacks to C.
-- **Tests**: `DO $$ BEGIN RAISE NOTICE 'x'; END $$` reaches the handler, silencing works, and moving the connection doesn't break it.
 
 ## types-datetime-uuid-json
 

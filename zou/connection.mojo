@@ -1,11 +1,12 @@
 """Connection to a Postgres server."""
 from zou.cache import StatementCache
 from zou.copy import CopyIn, CopyOut
-from zou.error import NoStatementError, PostgresError, ZouError, _statement_error
+from zou.error import NoStatementError, PostgresError, PrepareError, SQLInputError, ZouError, _statement_error
 from zou.inner_connection import CopyFormat, InnerConnection
 from zou.libpq.types import PQTRANS_ACTIVE, PQTRANS_IDLE, PQTRANS_INERROR, PQTRANS_INTRANS, PGconn
+from zou.notice import Notice, NoticeHandler, NoticeHandlerFn
 from zou.params import Params
-from zou.placeholder import ParsedSql
+from zou.placeholder import ParsedSql, PlaceholderStyle
 from zou.raw_statement import RawStatement
 from zou.row import MappedRows, RowTransformFn, TypedRows
 from zou.sqlstate import SqlState
@@ -16,6 +17,10 @@ from zou.types.from_sql import FromSQL
 from zou.util import MoveDestructible
 
 
+def _ignore_notice(notice: Notice):
+    pass
+
+
 struct Connection(Movable):
     """A connection to a Postgres server."""
 
@@ -23,6 +28,8 @@ struct Connection(Movable):
     """The inner connection."""
     var cache: StatementCache
     """Idle statements kept for reuse by `prepare_cached()`."""
+    var _placeholder_style: PlaceholderStyle
+    """How placeholders are written."""
     var _changes: Int64
     """What `changes()` returns."""
     var _transaction_options: TransactionOptions
@@ -65,6 +72,7 @@ struct Connection(Movable):
         """
         self.db = conn^
         self.cache = StatementCache()
+        self._placeholder_style = PlaceholderStyle.native
         self._changes = 0
         self._transaction_options = TransactionOptions()
 
@@ -155,7 +163,16 @@ struct Connection(Movable):
         return self.db.server_version()
 
     def _parse(self, var sql: String) raises ZouError -> ParsedSql:
-        var parsed = ParsedSql(sql^)
+        var parsed = ParsedSql(sql^, self._placeholder_style)
+        if case .some(error) = parsed.error:
+            raise PrepareError(
+                SQLInputError(
+                    PostgresError(error.message.copy(), SqlState.SYNTAX_ERROR),
+                    error.message.copy(),
+                    parsed.original.copy(),
+                    error.offset,
+                )
+            )
         if not parsed.has_statement:
             raise NoStatementError()
         return parsed^
@@ -255,11 +272,76 @@ struct Connection(Movable):
             MultipleStatementError: If multiple statements are found in the SQL string.
         """
         var key = String(sql.strip())
-        var index = self.cache.find(key)
+        var index = self.cache.find(key, self._placeholder_style)
         if index:
             return Statement[origin_of(self)](Pointer(to=self), self.cache.take(index.value()), key^)
         var stmt = self._prepare_raw(key.copy())
         return Statement[origin_of(self)](Pointer(to=self), stmt^, key^)
+
+    def register_notice_handler[F: NoticeHandlerFn, //](mut self, var handler: F):
+        """Registers a function to call with the notices and warnings the server sends.
+
+        Without one, libpq prints them to stderr. There can only be one handler per connection: registering a new
+        one replaces the previous one. Notices sent while connecting come too early for it.
+
+        ```mojo
+        from std.memory import ArcPointer
+        from zou import Connection, Notice
+
+        def main() raises:
+            var db = Connection.open()
+            var messages = ArcPointer(List[String]())
+
+            def keep(notice: Notice) {var messages}:
+                messages[].append(String(notice))
+
+            db.register_notice_handler(keep)
+            db.execute_batch("DROP TABLE IF EXISTS nothing_here")
+            print(messages[])
+        ```
+
+        A closure must own what it captures, with `{var x}`; one that captures a reference is refused at compile
+        time. The handler is called while a method of the connection is running, so it must not use the
+        connection. The server only sends messages that `client_min_messages` lets through.
+
+        Parameters:
+            F: The type of the handler.
+
+        Args:
+            handler: The function or closure to call. It can't raise.
+        """
+        self.db.set_notice_handler(NoticeHandler(handler^))
+
+    def silence_notices(mut self):
+        """Ignores notices and warnings from now on, instead of printing them to stderr or calling a handler."""
+        self.db.set_notice_handler(NoticeHandler(_ignore_notice))
+
+    def clear_notice_handler(mut self):
+        """Unregisters the notice handler, so that notices are printed to stderr again."""
+        self.db.set_notice_handler(None)
+
+    def set_placeholder_style(mut self, style: PlaceholderStyle):
+        """Sets how placeholders are written in SQL given to this connection from now on.
+
+        `PlaceholderStyle.pyformat` is for SQL written for psycopg:
+
+        ```mojo
+        from zou import Connection, PlaceholderStyle
+
+        def main() raises:
+            var db = Connection.open()
+            db.set_placeholder_style(PlaceholderStyle.pyformat)
+            print(db.one_column[Int]("SELECT %s::int + %s::int", (1, 2)))
+            print(db.one_column[Int]("SELECT %(a)s::int %% 3", {"a": 5}))
+        ```
+
+        The key of a named parameter has no `%` or parentheses: `{"a": ...}`. In a statement with placeholders,
+        any other `%` must be doubled.
+
+        Args:
+            style: The style. A new connection uses `PlaceholderStyle.native`.
+        """
+        self._placeholder_style = style
 
     def set_prepared_statement_cache_capacity(mut self, capacity: Int):
         """Sets how many idle statements `prepare_cached()` keeps.
