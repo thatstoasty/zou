@@ -18,4 +18,5 @@ Requires Mojo 1.3.0 and libpq 17.
 - Transactions with isolation levels, and nested savepoints.
 - A prepared statement cache.
 - `stream()`, for results larger than memory.
+- `copy_in()` and `copy_out()`, for bulk loading and exporting.
 - `ZouError` and `SqlState`.

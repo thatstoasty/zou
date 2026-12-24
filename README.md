@@ -14,11 +14,12 @@
 - **Type-Safe Queries**: Retrieve data with type-checked column access
 - **Row Mapping**: Transform rows into your own structs, with a function or by reflection
 - **Streaming**: Read results larger than memory, a chunk of rows at a time
+- **COPY**: Load and export rows in bulk
 - **Transactions**: Isolation levels, read-only and deferrable transactions
 - **Savepoints**: Nested savepoints for fine-grained rollback control
 - **Structured Errors**: SQLSTATE codes, constraint names, and the offset of a mistake in your SQL
 
-What is planned but not there yet, such as `COPY` and `LISTEN`/`NOTIFY`, is in [FUTURE.md](FUTURE.md).
+What is planned but not there yet, such as `LISTEN`/`NOTIFY`, is in [FUTURE.md](FUTURE.md).
 
 ## Adding the `zou` package to your project
 
@@ -247,6 +248,49 @@ def main() raises:
 - **Use a `with` block.** A query can fail after its first rows. The loop then stops, and the end of the block raises the error. Up to `chunk_size - 1` rows from just before the failure are lost.
 - **The connection is busy** until the last row has been read or the block ends. Running anything else on it raises an error with the code `SqlState.OBJECT_IN_USE`, and the stream carries on unharmed. Use a second connection to write while reading.
 - **Leaving early reads and discards the rest**, which takes a while if there is a lot left. Add a `LIMIT` if you only need the start.
+
+### Bulk Loading and Exporting
+
+`COPY` is the fastest way to move many rows in or out of Postgres.
+
+```mojo
+from zou import Connection
+
+def main() raises:
+    var db = Connection.open()
+    db.execute_batch("CREATE TEMPORARY TABLE users (id INTEGER, name TEXT)")
+
+    # Load rows. They take effect at the end of the block.
+    with db.copy_in("COPY users (id, name) FROM STDIN") as copy:
+        copy.write_row((1, "Alice"))
+        copy.write_row((2, None))
+    print("Loaded", db.changes(), "rows")
+
+    # Load data that is already formatted, in pieces of any size
+    with db.copy_in("COPY users FROM STDIN (FORMAT csv)") as copy:
+        copy.write("3,Carol\n4,Dave\n".as_bytes())
+
+    # Export data as the server formats it
+    with db.copy_out("COPY users TO STDOUT (FORMAT csv, HEADER)") as copy:
+        for data in copy:
+            print(String(from_utf8=Span(data)), end="")
+
+    # Or read the values as text, with None for NULL
+    with db.copy_out("COPY users TO STDOUT") as copy:
+        while True:
+            var row = copy.read_row()
+            if not row:
+                break
+            print(row.value()[0].value(), row.value()[1].or_else("(no name)"))
+```
+
+- **All or nothing.** If the block raises, or the server refuses a row, nothing is loaded. The server only reports a bad row at the end; the error's `context` says which line it was. Leaving the block with `return` or `break` loads the rows written so far; call `copy.abort()` to throw them away.
+- **Without a `with` block, call `finish()`.** A copy that is just dropped loads nothing.
+- **`write_row()` and `read_row()` need the default text format**, so leave out `FORMAT`, `DELIMITER`, `NULL` and `ENCODING` in the SQL. For anything else use `write()`, `read()` or a loop.
+- **`write_row()` takes** a tuple, a `List` or an `Array` of the types in [Writing to SQL](#writing-to-sql-tosql). Your own types can be rows by implementing `CopyRow`.
+- **The connection is busy** until the copy ends, as with a stream.
+
+Use `stream()` instead of `copy_out()` to read typed values.
 
 ### Transactions
 

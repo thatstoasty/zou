@@ -28,7 +28,8 @@ from zou.row import (
 from zou.sqlstate import SqlState
 from zou.stream import DEFAULT_CHUNK_SIZE, RowStream
 from zou.types.from_sql import FromSQL
-from zou.types.to_sql import ToSQL, ToSQLError
+from zou.types.to_sql import ToSQL
+from zou.types.value_ref import ValueRef
 from zou.util import MoveDestructible
 
 
@@ -213,7 +214,7 @@ struct Statement[conn: MutOrigin](Movable):
         Raises:
             BindIndexError: If the statement has no such parameter.
         """
-        self.bind_text(index, String("true" if value else "false"))
+        self._set_parameter(index, Parameter(ValueRef[ImmStaticOrigin].boolean(value)))
 
     def bind_int64(mut self, index: UInt, value: Int64) raises BindError:
         """Binds a 64-bit integer value to the specified parameter.
@@ -225,7 +226,7 @@ struct Statement[conn: MutOrigin](Movable):
         Raises:
             BindIndexError: If the statement has no such parameter.
         """
-        self.bind_text(index, String(value))
+        self._set_parameter(index, Parameter(ValueRef[ImmStaticOrigin].integer(value)))
 
     def bind_double(mut self, index: UInt, value: Float64) raises BindError:
         """Binds a double-precision float value to the specified parameter.
@@ -237,7 +238,7 @@ struct Statement[conn: MutOrigin](Movable):
         Raises:
             BindIndexError: If the statement has no such parameter.
         """
-        self.bind_text(index, String(value))
+        self._set_parameter(index, Parameter(ValueRef[ImmStaticOrigin].real(value)))
 
     def bind_text(mut self, index: UInt, value: StringSpan) raises BindError:
         """Binds a value in text form to the specified parameter.
@@ -252,9 +253,7 @@ struct Statement[conn: MutOrigin](Movable):
             BindIndexError: If the statement has no such parameter.
             ToSQLError.nul_byte: If the text contains a NUL byte.
         """
-        if Byte(0) in value.as_bytes():
-            raise ToSQLError.nul_byte()
-        self._set_parameter(index, Parameter(value.as_bytes(), is_binary=False))
+        self._set_parameter(index, Parameter(ValueRef.text(value)))
 
     def bind_blob(mut self, index: UInt, value: ImmSpan[Byte, _]) raises BindError:
         """Binds bytes to the specified parameter.
@@ -268,7 +267,7 @@ struct Statement[conn: MutOrigin](Movable):
         Raises:
             BindIndexError: If the statement has no such parameter.
         """
-        self._set_parameter(index, Parameter(value, is_binary=True))
+        self._set_parameter(index, Parameter(ValueRef.blob(value)))
 
     def bind_parameter[T: AnyType](mut self, parameter: T, index: UInt) raises BindError:
         """Binds a parameter to a specific position in the statement.
@@ -289,38 +288,10 @@ struct Statement[conn: MutOrigin](Movable):
         ), t"`parameter` must conform to `ToSQL` trait. {reflect[T].name()} does not implement `ToSQL`."
         var output = parameter.to_sql()
         match output:
-            case .owned(owned):
-                match owned:
-                    case .null():
-                        self.bind_null(index)
-                    case .boolean(value):
-                        self.bind_bool(index, value)
-                    case .integer(value):
-                        self.bind_int64(index, value)
-                    case .real(value):
-                        self.bind_double(index, value)
-                    case .numeric(value):
-                        self.bind_text(index, value)
-                    case .text(value):
-                        self.bind_text(index, value)
-                    case .blob(value):
-                        self.bind_blob(index, Span(value))
-            case .borrowed(borrowed):
-                match borrowed:
-                    case .null():
-                        self.bind_null(index)
-                    case .boolean(value):
-                        self.bind_bool(index, value)
-                    case .integer(value):
-                        self.bind_int64(index, value)
-                    case .real(value):
-                        self.bind_double(index, value)
-                    case .numeric(value):
-                        self.bind_text(index, value)
-                    case .text(value):
-                        self.bind_text(index, value)
-                    case .blob(value):
-                        self.bind_blob(index, value)
+            case .owned(value):
+                self._set_parameter(index, Parameter(value.as_ref()))
+            case .borrowed(value):
+                self._set_parameter(index, Parameter(value))
 
     def bind_parameter_count(self) -> Int32:
         """Returns the number of parameters in the statement.

@@ -139,6 +139,28 @@ struct ParsedSql(Copyable):
             self.sql = String(unsafe_from_utf8=out)
         self.original = sql^
 
+    def starts_with(self, keyword: StringSpan) -> Bool:
+        """Returns whether the first word of the SQL is a certain one, ignoring case and comments before it.
+
+        Args:
+            keyword: The word, in lower case.
+
+        Returns:
+            True if it is.
+        """
+        var s = self.original.as_bytes()
+        var i = 0
+        while i < len(s):
+            if _is_space(s[i]) or s[i] == _b[";"]():
+                i += 1
+            elif s[i] == _b["-"]() and _at(s, i + 1) == _b["-"]():
+                i = _skip_line(s, i)
+            elif s[i] == _b["/"]() and _at(s, i + 1) == _b["*"]():
+                i = _skip_block_comment(s, i)
+            else:
+                break
+        return StringSpan(unsafe_from_utf8=s[i : _skip_ident(s, i)]).lower() == keyword
+
     def parameter_index(self, name: StringSpan) -> Optional[UInt]:
         """Returns the number of the parameter with the given name.
 

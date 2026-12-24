@@ -1,5 +1,6 @@
 """Owner of the libpq connection. Not meant for library consumers; use `Connection`."""
 from std.ffi import c_char, c_int
+from zou.enums import DataType
 from zou.error import PostgresError
 from zou.libpq.connection import PQconnectdbParams, PQdb, PQfinish, PQserverVersion, PQstatus, PQtransactionStatus
 from zou.libpq.exec import (
@@ -8,13 +9,16 @@ from zou.libpq.exec import (
     PQexec,
     PQexecParams,
     PQexecPrepared,
+    PQgetCopyData,
     PQgetResult,
     PQprepare,
+    PQputCopyData,
+    PQputCopyEnd,
     PQsendQueryParams,
     PQsendQueryPrepared,
     PQsetChunkedRowsMode,
 )
-from zou.libpq.result import PQclear, PQresultStatus
+from zou.libpq.result import PQbinaryTuples, PQclear, PQfreemem, PQnfields, PQresultStatus
 from zou.libpq.types import (
     CONNECTION_OK,
     PGRES_COMMAND_OK,
@@ -33,6 +37,9 @@ from zou.libpq.types import (
 )
 from zou.result import RawResult
 from zou.sqlstate import SqlState
+from zou.types.encode import _append_value
+from zou.types.to_sql import ToSQLError
+from zou.types.value_ref import ValueRef
 from zou.util import _c_string
 
 
@@ -57,18 +64,21 @@ struct Parameter(Copyable):
         self.is_null = True
         self.is_binary = False
 
-    def __init__(out self, value: ImmSpan[Byte, _], *, is_binary: Bool):
+    def __init__(out self, value: ValueRef) raises ToSQLError:
         """Creates a parameter by copying a value.
 
         Args:
-            value: The value. Must not contain a NUL byte unless it is binary.
-            is_binary: Whether to send the value in binary format.
+            value: The value.
+
+        Raises:
+            ToSQLError.nul_byte: If a text contains a NUL byte.
         """
-        self.data = List[Byte](capacity=len(value) + 1)
-        self.data.extend(value)
+        self.data = List[Byte]()
+        _append_value(value, self.data)
         self.data.append(0)
-        self.is_null = False
-        self.is_binary = is_binary
+        self.is_null = value.data_type() == DataType.null
+        # For `bytea`, the binary format is just the bytes.
+        self.is_binary = value.data_type() == DataType.blob
 
 
 struct _ParameterArrays:
@@ -91,6 +101,16 @@ struct _ParameterArrays:
                 )
             self.lengths.append(c_int(len(p.data) - 1))
             self.formats.append(_BINARY_FORMAT if p.is_binary else _TEXT_FORMAT)
+
+
+@fieldwise_init
+struct CopyFormat(ImplicitlyCopyable):
+    """What the server says about a COPY when it starts."""
+
+    var column_count: Int
+    """The number of columns."""
+    var is_binary: Bool
+    """Whether the data is in the binary format, rather than text or CSV."""
 
 
 struct InnerConnection(not Deinitable else "InnerConnection must be explicitly destroyed. Use close().", Movable):
@@ -153,7 +173,7 @@ struct InnerConnection(not Deinitable else "InnerConnection must be explicitly d
         """Returns whether the results of a command have not all been read yet.
 
         Returns:
-            True while a stream is open.
+            True while a stream or COPY is open.
         """
         return self.transaction_status() == PQTRANS_ACTIVE
 
@@ -166,8 +186,8 @@ struct InnerConnection(not Deinitable else "InnerConnection must be explicitly d
         if self.is_busy():
             raise PostgresError(
                 (
-                    "the connection is busy: a stream on it has not been read to its end. Finish it first, or use"
-                    " another connection"
+                    "the connection is busy: a stream or COPY on it has not ended. Finish it first, or use another"
+                    " connection"
                 ),
                 SqlState.OBJECT_IN_USE,
             )
@@ -395,15 +415,166 @@ struct InnerConnection(not Deinitable else "InnerConnection must be explicitly d
             pass
 
     def discard_results(mut self):
-        """Like `end_results()`, but ignores errors."""
+        """Like `end_results()`, but ignores errors. A COPY to the server is aborted, one from it read to its end."""
         while case .some(ptr) = PQgetResult(self._ptr):
+            var status = PQresultStatus(ptr)
             PQclear(ptr)
+            # libpq keeps returning a COPY status until the COPY has been ended.
+            if status == PGRES_COPY_IN or status == PGRES_COPY_BOTH:
+                var reason = String("the COPY was abandoned")
+                if PQputCopyEnd(self._ptr, _ptr(reason)) != 1:
+                    break
+            if status == PGRES_COPY_OUT or status == PGRES_COPY_BOTH:
+                if self._skip_copy_data() != -1:
+                    break
         self._close_pending()
 
-    def interrupt(mut self):
-        """Makes a busy connection usable for ending its transaction, at the expense of the stream being read.
+    def _skip_copy_data(self) -> c_int:
+        """Reads and discards the data of a COPY from the server.
 
-        The stream raises an error when it is read further.
+        Returns:
+            -1 if everything was read, -2 on error.
+        """
+        while True:
+            var buffer = Optional[MutExternalPointer[Byte]](None)
+            var length = PQgetCopyData(self._ptr, Pointer(to=buffer), 0)
+            if case .some(data) = buffer:
+                PQfreemem(data)
+            if length < 0:
+                return length
+
+    def start_copy(mut self, var sql: String, *, to_server: Bool) raises PostgresError -> CopyFormat:
+        """Starts a COPY. Any other statement is run, but then raises an error.
+
+        Args:
+            sql: The COPY statement.
+            to_server: Whether it must be `FROM STDIN` rather than `TO STDOUT`.
+
+        Returns:
+            The format of the data.
+
+        Raises:
+            PostgresError: If the statement fails, or is not such a COPY.
+        """
+        self.check_idle()
+        _check_no_nul(sql)
+        # Unlike `PQexec`, this makes the server reject several statements.
+        var arrays = _ParameterArrays([])
+        var maybe = PQexecParams(
+            self._ptr,
+            sql.as_c_string_span().ptr(),
+            0,
+            Optional[ImmExternalPointer[Oid]](None),
+            arrays.values.unsafe_ptr(),
+            arrays.lengths.unsafe_ptr(),
+            arrays.formats.unsafe_ptr(),
+            _TEXT_FORMAT,
+        )
+        if case .some(ptr) = maybe:
+            if PQresultStatus(ptr) == (PGRES_COPY_IN if to_server else PGRES_COPY_OUT):
+                var format = CopyFormat(Int(PQnfields(ptr)), PQbinaryTuples(ptr) != 0)
+                PQclear(ptr)
+                return format
+        _ = self._result(maybe)
+        raise PostgresError(
+            String(
+                "the statement ran on the server, but it is not a COPY ",
+                "FROM STDIN" if to_server else "TO STDOUT",
+            ),
+            SqlState.INVALID_PARAMETER_VALUE,
+        )
+
+    def put_copy_data(mut self, data: ImmSpan[Byte, _]) raises PostgresError:
+        """Sends data during a COPY to the server.
+
+        Args:
+            data: The data.
+
+        Raises:
+            PostgresError: If the connection is lost.
+        """
+        comptime MAX_PIECE = 1 << 30  # libpq takes the length as a C int.
+        var start = 0
+        while start < len(data):
+            var end = min(start + MAX_PIECE, len(data))
+            if PQputCopyData(self._ptr, data[start:end].unsafe_ptr(), c_int(end - start)) != 1:
+                raise PostgresError.from_connection(self._ptr)
+            start = end
+
+    def end_copy_in(mut self, var abort_reason: Optional[String] = None) raises PostgresError -> Int64:
+        """Ends a COPY to the server, leaving the connection idle.
+
+        Args:
+            abort_reason: Why to throw the data away, or None to keep it.
+
+        Returns:
+            The number of rows loaded.
+
+        Raises:
+            PostgresError: If the server rejects the data, or `abort_reason` was given.
+        """
+        var message: _CStringOrNull = None
+        if abort_reason:
+            message = _ptr(abort_reason.value())
+        var sent = PQputCopyEnd(self._ptr, message)
+        _ = abort_reason^  # `message` points into it.
+        if sent != 1:
+            var error = PostgresError.from_connection(self._ptr)
+            self.discard_results()
+            raise error^
+        return self._copy_result()
+
+    def get_copy_data(mut self) raises PostgresError -> Optional[List[Byte]]:
+        """Waits for the next piece of data of a COPY from the server.
+
+        Returns:
+            The data, or None at the end. `end_copy_out()` must follow then.
+
+        Raises:
+            PostgresError: If the connection is lost.
+        """
+        var buffer = Optional[MutExternalPointer[Byte]](None)
+        var length = PQgetCopyData(self._ptr, Pointer(to=buffer), 0)
+        if case .some(data) = buffer:
+            var bytes = List[Byte](Span(unsafe_ptr=data, length=Int(length)))
+            PQfreemem(data)
+            return bytes^
+        if length == -1:
+            return None
+        var error = PostgresError.from_connection(self._ptr)
+        self.discard_results()
+        raise error^
+
+    def end_copy_out(mut self, *, at_end: Bool) raises PostgresError -> Int64:
+        """Reads a COPY from the server to its end, leaving the connection idle.
+
+        Args:
+            at_end: Whether `get_copy_data()` has returned None.
+
+        Returns:
+            The number of rows copied.
+
+        Raises:
+            PostgresError: If the COPY failed.
+        """
+        if not at_end and self._skip_copy_data() != -1:
+            var error = PostgresError.from_connection(self._ptr)
+            self.discard_results()
+            raise error^
+        return self._copy_result()
+
+    def _copy_result(mut self) raises PostgresError -> Int64:
+        var rows = Int64(0)
+        while True:
+            var result = self.next_result()
+            if not result:
+                return rows
+            rows = result.value().affected_rows()
+
+    def interrupt(mut self):
+        """Makes a busy connection usable for ending its transaction, at the expense of the stream or COPY on it.
+
+        It raises an error when it is used further.
         """
         if self.is_busy():
             self.discard_results()
@@ -411,13 +582,14 @@ struct InnerConnection(not Deinitable else "InnerConnection must be explicitly d
 
     def _close_pending(mut self):
         """Closes the statements that were dropped while the connection was busy."""
-        while len(self._pending_close) > 0:
+        # Still being busy here means that libpq ran out of memory.
+        while len(self._pending_close) > 0 and not self.is_busy():
             try:
                 self.close_prepared(self._pending_close.pop())
             except:
                 pass  # The connection is gone, and the statements with it.
 
-    def _result(self, maybe: Optional[MutExternalPointer[PGresult]]) raises PostgresError -> RawResult:
+    def _result(mut self, maybe: Optional[MutExternalPointer[PGresult]]) raises PostgresError -> RawResult:
         """Takes ownership of what a command returned.
 
         Args:
@@ -441,12 +613,10 @@ struct InnerConnection(not Deinitable else "InnerConnection must be explicitly d
             return RawResult(ptr)
         if status == PGRES_COPY_IN or status == PGRES_COPY_OUT or status == PGRES_COPY_BOTH:
             PQclear(ptr)
-            # The next command makes libpq end the COPY, so run an empty one to get the connection back.
-            var empty = String()
-            if case .some(drained) = PQexec(self._ptr, empty.as_c_string_span().ptr()):
-                PQclear(drained)
+            self.discard_results()
             raise PostgresError(
-                "zou does not support COPY FROM STDIN or COPY TO STDOUT yet", SqlState.FEATURE_NOT_SUPPORTED
+                "COPY FROM STDIN must be run with `copy_in()`, and COPY TO STDOUT with `copy_out()`",
+                SqlState.FEATURE_NOT_SUPPORTED,
             )
         var error = PostgresError.from_result(ptr)
         PQclear(ptr)

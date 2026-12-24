@@ -1,5 +1,6 @@
 """Transactions and savepoints."""
 from zou.connection import Connection
+from zou.copy import CopyIn, CopyOut
 from zou.error import PostgresError, ZouError
 from zou.row import MappedRows, RowTransformFn, TypedRows
 from zou.sqlstate import SqlState
@@ -434,6 +435,42 @@ struct Transaction[conn_origin: MutOrigin](Movable):
         """
         return self.conn[]._stream(sql^, params, chunk_size)._rebind_origin[origin_of(self, self.conn[])]().as_type[T]()
 
+    def copy_in(mut self, var sql: String) raises ZouError -> CopyIn[origin_of(self, self.conn[])]:
+        """Starts loading rows with `COPY ... FROM STDIN`, the fastest way to insert many.
+
+        Use it in a `with` block. The underlying connection is busy until the copy has ended. See `CopyIn`.
+
+        Args:
+            sql: The `COPY ... FROM STDIN` statement. It can't have parameters.
+
+        Returns:
+            The copy.
+
+        Raises:
+            PostgresError: If the server rejects the statement, the SQL is not such a COPY, or the connection is
+                busy.
+        """
+        var started = self.conn[]._start_copy(sql^, to_server=True)
+        return CopyIn(self.conn.unsafe_origin_cast[origin_of(self, self.conn[])](), started[0].copy(), started[1])
+
+    def copy_out(mut self, var sql: String) raises ZouError -> CopyOut[origin_of(self, self.conn[])]:
+        """Starts exporting data with `COPY ... TO STDOUT`.
+
+        Use it in a `with` block. The underlying connection is busy until the copy has ended. See `CopyOut`.
+
+        Args:
+            sql: The `COPY ... TO STDOUT` statement. It can't have parameters.
+
+        Returns:
+            The copy.
+
+        Raises:
+            PostgresError: If the server rejects the statement, the SQL is not such a COPY, or the connection is
+                busy.
+        """
+        var started = self.conn[]._start_copy(sql^, to_server=False)
+        return CopyOut(self.conn.unsafe_origin_cast[origin_of(self, self.conn[])](), started[0].copy(), started[1])
+
     def changes(self) -> Int64:
         """Returns the number of rows changed, inserted, or deleted by the most
         recent SQL statement on the underlying connection.
@@ -834,6 +871,42 @@ struct Savepoint[conn_origin: MutOrigin](Movable):
             InvalidParameterCountError: If the number of parameters given doesn't match the statement.
         """
         return self.conn[]._stream(sql^, params, chunk_size)._rebind_origin[origin_of(self, self.conn[])]().as_type[T]()
+
+    def copy_in(mut self, var sql: String) raises ZouError -> CopyIn[origin_of(self, self.conn[])]:
+        """Starts loading rows with `COPY ... FROM STDIN`, the fastest way to insert many.
+
+        Use it in a `with` block. The underlying connection is busy until the copy has ended. See `CopyIn`.
+
+        Args:
+            sql: The `COPY ... FROM STDIN` statement. It can't have parameters.
+
+        Returns:
+            The copy.
+
+        Raises:
+            PostgresError: If the server rejects the statement, the SQL is not such a COPY, or the connection is
+                busy.
+        """
+        var started = self.conn[]._start_copy(sql^, to_server=True)
+        return CopyIn(self.conn.unsafe_origin_cast[origin_of(self, self.conn[])](), started[0].copy(), started[1])
+
+    def copy_out(mut self, var sql: String) raises ZouError -> CopyOut[origin_of(self, self.conn[])]:
+        """Starts exporting data with `COPY ... TO STDOUT`.
+
+        Use it in a `with` block. The underlying connection is busy until the copy has ended. See `CopyOut`.
+
+        Args:
+            sql: The `COPY ... TO STDOUT` statement. It can't have parameters.
+
+        Returns:
+            The copy.
+
+        Raises:
+            PostgresError: If the server rejects the statement, the SQL is not such a COPY, or the connection is
+                busy.
+        """
+        var started = self.conn[]._start_copy(sql^, to_server=False)
+        return CopyOut(self.conn.unsafe_origin_cast[origin_of(self, self.conn[])](), started[0].copy(), started[1])
 
     def changes(self) -> Int64:
         """Returns the number of rows changed, inserted, or deleted by the most

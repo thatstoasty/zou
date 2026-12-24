@@ -209,3 +209,46 @@ def PQgetResult(conn: MutPointer[PGconn, _]) -> Optional[MutExternalPointer[PGre
         The next result, or NULL once the command is done and the connection is ready for another one.
     """
     return libpq()._PQgetResult(conn)
+
+
+def PQputCopyData(conn: MutPointer[PGconn, _], buffer: ImmPointer[Byte, _], nbytes: c_int) -> c_int:
+    """Sends data to the server during a COPY to it.
+
+    Args:
+        conn: The connection.
+        buffer: The data. It need not end at the end of a row.
+        nbytes: The length of the data.
+
+    Returns:
+        1 if the data was sent or queued, -1 on error. An error in the data itself is only reported at the end.
+    """
+    return libpq()._PQputCopyData(conn, buffer, nbytes)
+
+
+def PQputCopyEnd(conn: MutPointer[PGconn, _], errormsg: Optional[ImmExternalPointer[c_char]]) -> c_int:
+    """Ends a COPY to the server. Read its result with `PQgetResult` afterwards.
+
+    Args:
+        conn: The connection.
+        errormsg: NULL to finish the COPY, or a message to make it fail with.
+
+    Returns:
+        1 if the end was sent or queued, -1 on error.
+    """
+    return libpq()._PQputCopyEnd(conn, errormsg)
+
+
+def PQgetCopyData(
+    conn: MutPointer[PGconn, _], buffer: MutPointer[Optional[MutExternalPointer[Byte]], _], is_async: c_int
+) -> c_int:
+    """Receives data during a COPY from the server.
+
+    Args:
+        conn: The connection.
+        buffer: Set to the data, which must be freed with `PQfreemem`, or to NULL if there is none.
+        is_async: Nonzero to return 0 instead of waiting for data.
+
+    Returns:
+        The length of the data, -1 once the COPY is done (its result then follows), or -2 on error.
+    """
+    return libpq()._PQgetCopyData(conn, buffer, is_async)

@@ -46,7 +46,7 @@ zou/result.mojo             `RawResult`: owns a PGresult; decodes values by colu
 zou/inner_connection.mojo   `InnerConnection`: owns the PGconn
 zou/raw_statement.mojo      `RawStatement`: SQL, parameters, and the server-side statement's name
         ↓
-zou/{connection,statement,row,stream,transaction}.mojo   public API
+zou/{connection,copy,statement,row,stream,transaction}.mojo   public API
 ```
 
 To add a libpq function: its field and loading in `handle.mojo`, a wrapper in the matching `zou/libpq/*.mojo`, then a safe method on `InnerConnection`, then the public method.
@@ -54,14 +54,15 @@ To add a libpq function: its field and loading in `handle.mojo`, a wrapper in th
 ### Design decisions
 
 - **`query()` buffers its result; `stream()` holds one chunk.** `Row` shares ownership of the `RawResult`, a whole result or a chunk, so rows outlive the statement and connection and need no origin parameters.
-- **A busy connection refuses everything else.** While a stream is open, libpq would silently throw away its unread rows if another command ran, and the borrow checker doesn't prevent that. Every method of `InnerConnection` that sends something calls `check_idle()` first. Statements dropped meanwhile are closed afterwards (`_pending_close`). A transaction dropped meanwhile calls `interrupt()`, which makes the stream raise.
+- **A busy connection refuses everything else.** While a stream or COPY is open, another command would make libpq silently throw away the unread rows or abort the COPY, and the borrow checker doesn't prevent that. Every method of `InnerConnection` that sends something calls `check_idle()` first. Statements dropped meanwhile are closed afterwards (`_pending_close`). A transaction dropped meanwhile calls `interrupt()`, which makes the stream or COPY raise.
 - **Values travel as text**, except `bytea` parameters, which are binary. Parameters are sent without a type, so the server infers it. Results are decoded by column OID (`DataType.from_oid`); a type without a case is text.
 - **One round trip for one-shot SQL.** `Connection.execute`, `one_row`, `maybe_one_row` and `one_column` use an unprepared statement (`PQexecParams`). `prepare` is `PQprepare` + `PQdescribePrepared`. This is why `execute` can refuse a row-returning prepared statement before running it, but a one-shot one only afterwards.
 - **Statements are closed with `PQclosePrepared`** (libpq 17), because `DEALLOCATE` fails inside an aborted transaction.
 - **Never let a commit fail silently.** `COMMIT` of an aborted transaction succeeds with the command tag `ROLLBACK`; zou turns that into `TransactionRolledBackError`. `BEGIN` inside a transaction is only a warning in Postgres; zou raises.
 - **A top-level savepoint owns a transaction**, as in SQLite. Postgres would reject it.
 - **SQL and text with NUL bytes are refused**: C would silently cut them short.
-- **COPY to or from the client is refused** until there is an API for it, and the connection is brought back to idle.
+- **COPY only runs through `copy_in()` and `copy_out()`.** Everything else refuses it and brings the connection back to idle. The server's COPY state must be ended before `PQgetResult` makes progress: until then it returns the same status forever. `discard_results()` takes care of that.
+- **Parameters and COPY share `_append_value`** (`zou/types/encode.mojo`), so that a value is written the same way in both.
 
 ### Resource ownership
 

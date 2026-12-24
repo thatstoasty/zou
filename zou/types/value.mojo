@@ -9,6 +9,7 @@ enum rendered as a string — where there is no existing buffer to point at.
 See `zou.types.to_sql.ToSQLOutput`, which is the enum a `ToSQL`
 implementation returns to choose between borrowing and owning.
 """
+from zou.types.value_ref import ValueRef
 
 
 union Value(Copyable, Defaultable, Writable):
@@ -43,6 +44,28 @@ union Value(Copyable, Defaultable, Writable):
         `Defaultable` can't be derived for a `union`, so it is defined explicitly.
         """
         self = Self.null()
+
+    def as_ref(self) -> ValueRef[origin_of(self)]:
+        """Borrows this value.
+
+        Returns:
+            The same value, without copying text or bytes.
+        """
+        match self:
+            case .null():
+                return ValueRef[origin_of(self)].null()
+            case .boolean(value):
+                return ValueRef[origin_of(self)].boolean(value)
+            case .integer(value):
+                return ValueRef[origin_of(self)].integer(value)
+            case .real(value):
+                return ValueRef[origin_of(self)].real(value)
+            case .numeric(value):
+                return ValueRef.numeric(StringSpan(value)).unsafe_origin_cast[origin_of(self)]()
+            case .text(value):
+                return ValueRef.text(StringSpan(value)).unsafe_origin_cast[origin_of(self)]()
+            case .blob(value):
+                return ValueRef.blob(Span(value)).unsafe_origin_cast[origin_of(self)]()
 
     def write_to(self, mut writer: Some[Writer]):
         """Write the string representation of the SQL value to the given writer.

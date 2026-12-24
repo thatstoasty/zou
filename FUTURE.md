@@ -10,8 +10,6 @@ Features left out of the first version, written so that Claude (or anyone) can t
 - Signatures here were not compiled. libpq facts come from its documentation; check them against the [libpq manual](https://www.postgresql.org/docs/current/libpq.html) when planning.
 - When a feature ships, delete its entry and add it to CHANGELOG.md and README.md.
 
-The [plan for `copy-in` and `copy-out`](plans/copy.md) is ready to build.
-
 ## Index
 
 | ID | Feature | Size | Priority | Depends on |
@@ -19,8 +17,6 @@ The [plan for `copy-in` and `copy-out`](plans/copy.md) is ready to build.
 | [placeholders-psycopg](#placeholders-psycopg) | `%s` and `%(name)s` placeholders | S | High | |
 | [notices](#notices) | Handle notices and warnings | S | High | |
 | [types-datetime-uuid-json](#types-datetime-uuid-json) | Date, time, uuid and json types | M | High | |
-| [copy-in](#copy-in) | `COPY FROM STDIN` writer | M | High | |
-| [copy-out](#copy-out) | `COPY TO STDOUT` reader | M | High | |
 | [cancel](#cancel) | Cancel a running query | M | Medium | |
 | [arrays](#arrays) | Array parameters and columns | M | Medium | |
 | [statement-reprepare](#statement-reprepare) | Re-prepare after a schema change | S | Medium | |
@@ -80,35 +76,6 @@ The [plan for `copy-in` and `copy-out`](plans/copy.md) is ready to build.
   - `json` keeps the text exactly; `jsonb` normalizes it.
   - Reading these as `String` works today and must keep working.
 - **Tests**: round trips, the edge cases above, and a session with a different time zone.
-
-## copy-in
-
-- **Goal**: bulk-load rows with `COPY ... FROM STDIN`, the fastest way to insert.
-- **API**: like psycopg:
-  ```mojo
-  with db.copy_in("COPY t (a, b) FROM STDIN") as copy:
-      copy.write_row((1, "x"))
-  # copy.write(bytes) for data that is already formatted
-  ```
-- **libpq**: `PQputCopyData`, `PQputCopyEnd`, `PQgetResult`, `PQexec` (bound).
-- **Touches**: new `zou/copy.mojo`; `zou/inner_connection.mojo`, which currently refuses every COPY with SQLSTATE 0A000 and restores the connection. That stays the behavior for `execute` and `execute_batch`.
-- **Pitfalls**:
-  - Text format needs its own escaping: `\\`, `\t`, `\n`, `\r`, and `\N` for NULL. A `\.` line ends the data.
-  - Leaving the block because of an error must call `PQputCopyEnd` with a message, so that nothing is loaded.
-  - After `PQputCopyEnd`, call `PQgetResult` until it returns null; errors in the data are only reported there.
-  - The connection can't be used for anything else meanwhile. Holding a mutable borrow of it, as `Transaction` does, expresses that.
-  - No need to buffer rows: libpq does, and one `PQputCopyData` per row measured as fast as large batches.
-- **Tests**: round trip of special characters and NULL, an aborted copy, a bad row, and use of the connection afterwards.
-
-## copy-out
-
-- **Goal**: read `COPY ... TO STDOUT`, for exports.
-- **API**: `db.copy_out(sql)` returns an iterator over chunks of bytes, with `.rows()` to parse text format.
-- **libpq**: `PQgetCopyData`, `PQgetResult`, `PQfreemem` (bound).
-- **Touches**: `zou/copy.mojo`, `zou/inner_connection.mojo`.
-- **Pitfalls**: `PQgetCopyData` returns -1 when done and -2 on error, and either way `PQgetResult` must be drained. Dropping the iterator early must drain or cancel, or the connection is unusable. `COPY (query)` takes no parameters.
-- **Tests**: a large export, stopping early, an error halfway.
-- **Depends on**: nothing, but share the unescaping code with `copy-in`.
 
 ## cancel
 

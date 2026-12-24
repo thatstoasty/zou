@@ -226,3 +226,15 @@ def PQfreemem(
         ptr: The memory.
     """
     _ = libpq()._PQfreemem(ptr)
+
+
+def PQbinaryTuples(res: ImmPointer[PGresult, _]) -> c_int:
+    """Returns whether a COPY that has started uses the binary format.
+
+    Args:
+        res: The result with a COPY status.
+
+    Returns:
+        1 for binary, 0 for any text format.
+    """
+    return libpq()._PQbinaryTuples(res)

@@ -1,12 +1,14 @@
 """Connection to a Postgres server."""
 from zou.cache import StatementCache
+from zou.copy import CopyIn, CopyOut
 from zou.error import NoStatementError, PostgresError, ZouError, _statement_error
-from zou.inner_connection import InnerConnection
+from zou.inner_connection import CopyFormat, InnerConnection
 from zou.libpq.types import PQTRANS_ACTIVE, PQTRANS_IDLE, PQTRANS_INERROR, PQTRANS_INTRANS, PGconn
 from zou.params import Params
 from zou.placeholder import ParsedSql
 from zou.raw_statement import RawStatement
 from zou.row import MappedRows, RowTransformFn, TypedRows
+from zou.sqlstate import SqlState
 from zou.statement import Statement
 from zou.stream import DEFAULT_CHUNK_SIZE, RowStream
 from zou.transaction import IsolationLevel, Savepoint, Transaction, TransactionOptions, TransactionState
@@ -129,7 +131,7 @@ struct Connection(Movable):
 
     def changes(self) -> Int64:
         """Returns the number of rows changed, inserted, or deleted by the most recent `execute()` or `execute_batch()`,
-        or by `stream()` with a statement that returns no rows.
+        by `stream()` with a statement that returns no rows, or copied by `copy_in()` or `copy_out()`.
 
         Returns:
             The number of rows changed. For a batch, that of its last statement.
@@ -534,6 +536,65 @@ struct Connection(Movable):
             InvalidParameterCountError: If the number of parameters given doesn't match the statement.
         """
         return self._stream(sql^, params, chunk_size).as_type[T]()
+
+    def _start_copy(mut self, var sql: String, *, to_server: Bool) raises ZouError -> Tuple[ParsedSql, CopyFormat]:
+        """Starts a COPY. See `copy_in()` and `copy_out()`.
+
+        Args:
+            sql: The statement.
+            to_server: Whether it must be `FROM STDIN` rather than `TO STDOUT`.
+
+        Returns:
+            The statement and the format of the data.
+
+        Raises:
+            ZouError: If the server rejects the statement, or it is not such a COPY.
+        """
+        var parsed = self._parse(sql^)
+        # Find out before running something else, such as a DELETE.
+        if not parsed.starts_with("copy"):
+            raise PostgresError("copy_in() and copy_out() only run COPY", SqlState.INVALID_PARAMETER_VALUE)
+        try:
+            var format = self.db.start_copy(parsed.sql.copy(), to_server=to_server)
+            return (parsed^, format)
+        except e:
+            raise _statement_error(e^, parsed)
+
+    def copy_in(mut self, var sql: String) raises ZouError -> CopyIn[origin_of(self)]:
+        """Starts loading rows with `COPY ... FROM STDIN`, the fastest way to insert many.
+
+        Use it in a `with` block. The connection is busy until the copy has ended. See `CopyIn`.
+
+        Args:
+            sql: The `COPY ... FROM STDIN` statement. It can't have parameters.
+
+        Returns:
+            The copy.
+
+        Raises:
+            PostgresError: If the server rejects the statement, the SQL is not such a COPY, or the connection is
+                busy.
+        """
+        var started = self._start_copy(sql^, to_server=True)
+        return CopyIn(Pointer(to=self), started[0].copy(), started[1])
+
+    def copy_out(mut self, var sql: String) raises ZouError -> CopyOut[origin_of(self)]:
+        """Starts exporting data with `COPY ... TO STDOUT`.
+
+        Use it in a `with` block. The connection is busy until the copy has ended. See `CopyOut`.
+
+        Args:
+            sql: The `COPY ... TO STDOUT` statement. It can't have parameters.
+
+        Returns:
+            The copy.
+
+        Raises:
+            PostgresError: If the server rejects the statement, the SQL is not such a COPY, or the connection is
+                busy.
+        """
+        var started = self._start_copy(sql^, to_server=False)
+        return CopyOut(Pointer(to=self), started[0].copy(), started[1])
 
     def table_exists(mut self, table: String, schema: Optional[String] = None) raises ZouError -> Bool:
         """Check if a table, partitioned table or foreign table exists.

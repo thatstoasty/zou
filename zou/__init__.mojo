@@ -4,6 +4,7 @@
 from std.prelude import SIMD, Array, Bool, Dict, Int, List, NoneType, Optional, Span, String, StringSpan, Tuple, UInt
 from zou.bind import BindIndex
 from zou.connection import Connection
+from zou.copy import CopyIn, CopyOut, CopyRow
 from zou.enums import DataType
 from zou.error import PostgresError, ZouError
 from zou.params import Params

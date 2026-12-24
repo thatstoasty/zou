@@ -106,6 +106,14 @@ struct libpq_handle(Movable):
     """Cached `PQsetChunkedRowsMode`."""
     var _PQgetResult: _DLCallable[Optional[MutExternalPointer[PGresult]], ImmUntrackedOrigin]
     """Cached `PQgetResult`."""
+    var _PQputCopyData: _DLCallable[c_int, ImmUntrackedOrigin]
+    """Cached `PQputCopyData`."""
+    var _PQputCopyEnd: _DLCallable[c_int, ImmUntrackedOrigin]
+    """Cached `PQputCopyEnd`."""
+    var _PQgetCopyData: _DLCallable[c_int, ImmUntrackedOrigin]
+    """Cached `PQgetCopyData`."""
+    var _PQbinaryTuples: _DLCallable[c_int, ImmUntrackedOrigin]
+    """Cached `PQbinaryTuples`."""
     var _PQclear: _DLCallable[NoneType, ImmUntrackedOrigin]
     """Cached `PQclear`."""
     var _PQresultStatus: _DLCallable[c_int, ImmUntrackedOrigin]
@@ -163,6 +171,10 @@ struct libpq_handle(Movable):
             self._PQsendQueryPrepared = _resolve[c_int](self.lib, "PQsendQueryPrepared")
             self._PQsetChunkedRowsMode = _resolve[c_int](self.lib, "PQsetChunkedRowsMode")
             self._PQgetResult = _resolve[Optional[MutExternalPointer[PGresult]]](self.lib, "PQgetResult")
+            self._PQputCopyData = _resolve[c_int](self.lib, "PQputCopyData")
+            self._PQputCopyEnd = _resolve[c_int](self.lib, "PQputCopyEnd")
+            self._PQgetCopyData = _resolve[c_int](self.lib, "PQgetCopyData")
+            self._PQbinaryTuples = _resolve[c_int](self.lib, "PQbinaryTuples")
             self._PQclear = _resolve[NoneType](self.lib, "PQclear")
             self._PQresultStatus = _resolve[c_int](self.lib, "PQresultStatus")
             self._PQresultErrorMessage = _resolve[ImmExternalPointer[c_char]](self.lib, "PQresultErrorMessage")
