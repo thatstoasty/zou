@@ -3,6 +3,9 @@ from zou.connection import Connection
 from zou.copy import CopyIn, CopyOut
 from zou.cursor import Cursor
 from zou.error import PostgresError, ZouError
+from zou.large_object import LargeObject
+from zou.libpq.types import Oid
+from zou.pending import PendingQuery
 from zou.pipeline import Pipeline
 from zou.row import MappedRows, RowTransformFn, TypedRows
 from zou.sqlstate import SqlState
@@ -191,6 +194,7 @@ struct Transaction[conn_origin: MutOrigin](Movable):
         if not conn[].is_autocommit():
             raise PostgresError("there is already a transaction in progress", SqlState.ACTIVE_SQL_TRANSACTION)
         conn[].execute_batch(options.to_sql())
+        conn[].transactions += 1
         self.finished = False
 
     def __deinit__(deinit self):
@@ -324,6 +328,66 @@ struct Transaction[conn_origin: MutOrigin](Movable):
         """
         var name = self.conn[]._declare_cursor(sql^, params, scroll)
         return Cursor(self.conn.unsafe_origin_cast[origin_of(self, self.conn[])](), name^)
+
+    def start_query[
+        P: AnyType, //
+    ](mut self, var sql: String, params: P = ()) raises ZouError -> PendingQuery[origin_of(self, self.conn[])]:
+        """Sends a statement without waiting for its result. See `Connection.start_query`.
+
+        Parameters:
+            P: The type of the parameters to bind. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+
+        Args:
+            sql: The SQL statement. It can return rows, but not be a `COPY`.
+            params: The parameters to bind to the SQL statement. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+
+        Returns:
+            The query in progress.
+
+        Raises:
+            InvalidParameterCountError: If the number of parameters given doesn't match the statement.
+            PostgresError: If the connection is busy or lost. Errors in the statement are raised by the query.
+        """
+        return PendingQuery(self.conn.unsafe_origin_cast[origin_of(self, self.conn[])](), sql^, params)
+
+    def create_large_object(self) raises ZouError -> Oid:
+        """Creates an empty large object. Open it to write to it.
+
+        Returns:
+            Its OID, to store in a table: nothing else refers to the object.
+
+        Raises:
+            PostgresError: If the server reports an error.
+        """
+        return self.conn[].one_column[Oid]("SELECT pg_catalog.lo_create(0)")
+
+    def open_large_object(
+        mut self, oid: Oid, *, read_only: Bool = False
+    ) raises ZouError -> LargeObject[origin_of(self, self.conn[])]:
+        """Opens a large object to read or write parts of it. See `LargeObject`.
+
+        Args:
+            oid: The OID of the object.
+            read_only: Whether to refuse writing.
+
+        Returns:
+            The object, positioned at its start.
+
+        Raises:
+            PostgresError: If there is no such object, or it may not be opened.
+        """
+        return LargeObject(self.conn.unsafe_origin_cast[origin_of(self, self.conn[])](), oid, read_only=read_only)
+
+    def delete_large_object(self, oid: Oid) raises ZouError:
+        """Deletes a large object. Deleting the row that holds its OID doesn't do that.
+
+        Args:
+            oid: The OID of the object.
+
+        Raises:
+            PostgresError: If there is no such object, or it may not be deleted.
+        """
+        _ = self.conn[].one_column[Int]("SELECT pg_catalog.lo_unlink($1::pg_catalog.oid)", (oid,))
 
     def pipeline(mut self) raises ZouError -> Pipeline[origin_of(self, self.conn[])]:
         """Starts sending statements without waiting for their results. See `Connection.pipeline`.
@@ -710,6 +774,7 @@ struct Savepoint[conn_origin: MutOrigin](Movable):
         self._owns_transaction = conn[].is_autocommit()
         if self._owns_transaction:
             conn[].execute_batch("BEGIN; SAVEPOINT ", quote_identifier(name))
+            conn[].transactions += 1
         else:
             conn[].execute_batch("SAVEPOINT ", quote_identifier(name))
         self.committed = False
@@ -844,6 +909,66 @@ struct Savepoint[conn_origin: MutOrigin](Movable):
         """
         var name = self.conn[]._declare_cursor(sql^, params, scroll)
         return Cursor(self.conn.unsafe_origin_cast[origin_of(self, self.conn[])](), name^)
+
+    def start_query[
+        P: AnyType, //
+    ](mut self, var sql: String, params: P = ()) raises ZouError -> PendingQuery[origin_of(self, self.conn[])]:
+        """Sends a statement without waiting for its result. See `Connection.start_query`.
+
+        Parameters:
+            P: The type of the parameters to bind. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+
+        Args:
+            sql: The SQL statement. It can return rows, but not be a `COPY`.
+            params: The parameters to bind to the SQL statement. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+
+        Returns:
+            The query in progress.
+
+        Raises:
+            InvalidParameterCountError: If the number of parameters given doesn't match the statement.
+            PostgresError: If the connection is busy or lost. Errors in the statement are raised by the query.
+        """
+        return PendingQuery(self.conn.unsafe_origin_cast[origin_of(self, self.conn[])](), sql^, params)
+
+    def create_large_object(self) raises ZouError -> Oid:
+        """Creates an empty large object. Open it to write to it.
+
+        Returns:
+            Its OID, to store in a table: nothing else refers to the object.
+
+        Raises:
+            PostgresError: If the server reports an error.
+        """
+        return self.conn[].one_column[Oid]("SELECT pg_catalog.lo_create(0)")
+
+    def open_large_object(
+        mut self, oid: Oid, *, read_only: Bool = False
+    ) raises ZouError -> LargeObject[origin_of(self, self.conn[])]:
+        """Opens a large object to read or write parts of it. See `LargeObject`.
+
+        Args:
+            oid: The OID of the object.
+            read_only: Whether to refuse writing.
+
+        Returns:
+            The object, positioned at its start.
+
+        Raises:
+            PostgresError: If there is no such object, or it may not be opened.
+        """
+        return LargeObject(self.conn.unsafe_origin_cast[origin_of(self, self.conn[])](), oid, read_only=read_only)
+
+    def delete_large_object(self, oid: Oid) raises ZouError:
+        """Deletes a large object. Deleting the row that holds its OID doesn't do that.
+
+        Args:
+            oid: The OID of the object.
+
+        Raises:
+            PostgresError: If there is no such object, or it may not be deleted.
+        """
+        _ = self.conn[].one_column[Int]("SELECT pg_catalog.lo_unlink($1::pg_catalog.oid)", (oid,))
 
     def pipeline(mut self) raises ZouError -> Pipeline[origin_of(self, self.conn[])]:
         """Starts sending statements without waiting for their results. See `Connection.pipeline`.

@@ -4,13 +4,17 @@ from zou.enums import DataType
 from zou.error import PostgresError
 from zou.libpq.connection import (
     PQconnectdbParams,
+    PQconnectStartParams,
     PQconsumeInput,
     PQdb,
     PQfinish,
+    PQflush,
     PQgetCurrentTimeUSec,
+    PQisBusy,
     PQnotifies,
     PQreset,
     PQserverVersion,
+    PQsetnonblocking,
     PQsetNoticeReceiver,
     PQsocket,
     PQsocketPoll,
@@ -40,6 +44,7 @@ from zou.libpq.exec import (
 )
 from zou.libpq.result import PQbinaryTuples, PQclear, PQfreemem, PQnfields, PQresultStatus
 from zou.libpq.types import (
+    CONNECTION_BAD,
     CONNECTION_OK,
     PGRES_COMMAND_OK,
     PGRES_COPY_BOTH,
@@ -155,6 +160,9 @@ struct InnerConnection(not Deinitable else "InnerConnection must be explicitly d
     var _default_receiver: Optional[MutExternalPointer[NoneType]]
     """libpq's own notice receiver, which prints to stderr."""
 
+    var _nonblocking: Bool
+    """Whether sending doesn't wait for the socket. Only while a `PendingQuery` is open."""
+
     def __init__(out self, var conninfo: String) raises PostgresError:
         """Connects to a server.
 
@@ -164,30 +172,21 @@ struct InnerConnection(not Deinitable else "InnerConnection must be explicitly d
         Raises:
             PostgresError: If connecting fails.
         """
-        var dbname_key = String("dbname")
-        var encoding_key = String("client_encoding")
-        var encoding = String("UTF8")
-        var name_key = String("fallback_application_name")
-        var name = String("zou")
-        # An entry after `dbname` overrides what the connection string in it says: Mojo strings are UTF-8, so
-        # no other encoding would work.
-        var keys: List[_CStringOrNull] = [_ptr(dbname_key), _ptr(encoding_key), _ptr(name_key), None]
-        var values: List[_CStringOrNull] = [_ptr(conninfo), _ptr(encoding), _ptr(name), None]
-        var maybe = PQconnectdbParams(keys.unsafe_ptr(), values.unsafe_ptr(), 1)
-        # The arrays hold untracked pointers, so keep the strings alive until here.
-        _ = (dbname_key^, encoding_key^, encoding^, name_key^, name^, conninfo^)
-        guard case .some(ptr) = maybe else:
-            raise PostgresError("out of memory")
-        if PQstatus(ptr) != CONNECTION_OK:
-            var error = PostgresError.from_connection(ptr)
-            PQfinish(ptr)
-            raise error^
+        self = Self(_connect(conninfo^, wait=True))
+
+    def __init__(out self, ptr: MutExternalPointer[PGconn]):
+        """Takes ownership of a connection.
+
+        Args:
+            ptr: The connection, which must be open.
+        """
         self._ptr = ptr
         self._statement_counter = 0
         self._pending_close = List[String]()
         self.interruptions = 0
         self._notice_handler = None
         self._default_receiver = PQsetNoticeReceiver(ptr, None, None)
+        self._nonblocking = False
 
     def close(deinit self):
         """Closes the connection."""
@@ -204,6 +203,68 @@ struct InnerConnection(not Deinitable else "InnerConnection must be explicitly d
         """
         return PQstatus(self._ptr) != CONNECTION_OK
 
+    def check_alive(mut self) -> Bool:
+        """Returns whether the server has not closed the connection, as far as can be told without asking it.
+
+        Returns:
+            False if the connection is lost.
+        """
+        # The first call can read a farewell message, and only the second one sees the end after it.
+        return PQconsumeInput(self._ptr) == 1 and PQconsumeInput(self._ptr) == 1 and not self.is_closed()
+
+    def _set_nonblocking(mut self, value: Bool):
+        if self._nonblocking != value:
+            self._nonblocking = value
+            _ = PQsetnonblocking(self._ptr, c_int(value))
+
+    def start_params(mut self, var sql: String, parameters: List[Parameter]) raises PostgresError:
+        """Sends a single statement without waiting for anything. `try_finish()` then has to be called repeatedly.
+
+        Args:
+            sql: The SQL, with `$N` placeholders.
+            parameters: The parameters.
+
+        Raises:
+            PostgresError: If the statement can't be sent.
+        """
+        self.check_idle()
+        self._set_nonblocking(True)
+        try:
+            self._send_params(sql^, parameters)
+        except e:
+            self._set_nonblocking(False)
+            raise e^
+
+    def try_finish(mut self, mut result: Optional[RawResult]) raises PostgresError -> Bool:
+        """Gets on with a statement from `start_params()` as far as is possible without waiting.
+
+        Args:
+            result: Set to the statement's result when that arrives, which can be before the statement is done.
+
+        Returns:
+            True once the statement is done and the connection is idle again.
+
+        Raises:
+            PostgresError: If the statement failed. The connection is idle again.
+        """
+        _ = PQflush(self._ptr)
+        _ = PQconsumeInput(self._ptr)
+        # If the connection is lost, `next_result()` doesn't wait but raises an error.
+        while PQisBusy(self._ptr) == 0 or self.is_closed():
+            var next = self.next_result()
+            if not next:
+                return True
+            result = next^
+        return False
+
+    def has_unsent(self) -> Bool:
+        """Returns whether part of a statement from `start_params()` is waiting for the socket to take it.
+
+        Returns:
+            True if `try_finish()` must also be called when the socket can be written to.
+        """
+        return PQflush(self._ptr) == 1
+
     def reset(mut self) raises PostgresError:
         """Connects to the server again.
 
@@ -213,6 +274,7 @@ struct InnerConnection(not Deinitable else "InnerConnection must be explicitly d
         # Statement names are never used twice, not even in the new session.
         self._pending_close.clear()
         self.interruptions += 1
+        self._set_nonblocking(False)
         PQreset(self._ptr)
         if self.is_closed():
             raise PostgresError.from_connection(self._ptr)
@@ -339,12 +401,15 @@ struct InnerConnection(not Deinitable else "InnerConnection must be explicitly d
         _check_no_nul(sql)
         return self._result(PQexec(self._ptr, sql.as_c_string_span().ptr()))
 
-    def exec_params(mut self, var sql: String, parameters: List[Parameter]) raises PostgresError -> RawResult:
+    def exec_params(
+        mut self, var sql: String, parameters: List[Parameter], *, binary: Bool = False
+    ) raises PostgresError -> RawResult:
         """Runs a single statement without preparing it first.
 
         Args:
             sql: The SQL, with `$N` placeholders.
             parameters: The parameters.
+            binary: Whether to return the rows in the binary format.
 
         Returns:
             The result.
@@ -364,7 +429,7 @@ struct InnerConnection(not Deinitable else "InnerConnection must be explicitly d
                 arrays.values.unsafe_ptr(),
                 arrays.lengths.unsafe_ptr(),
                 arrays.formats.unsafe_ptr(),
-                _TEXT_FORMAT,
+                _BINARY_FORMAT if binary else _TEXT_FORMAT,
             )
         )
 
@@ -394,12 +459,15 @@ struct InnerConnection(not Deinitable else "InnerConnection must be explicitly d
         )
         return self._result(PQdescribePrepared(self._ptr, name.as_c_string_span().ptr()))
 
-    def exec_prepared(mut self, var name: String, parameters: List[Parameter]) raises PostgresError -> RawResult:
+    def exec_prepared(
+        mut self, var name: String, parameters: List[Parameter], *, binary: Bool = False
+    ) raises PostgresError -> RawResult:
         """Runs a prepared statement.
 
         Args:
             name: The statement's name.
             parameters: The parameters.
+            binary: Whether to return the rows in the binary format.
 
         Returns:
             The result.
@@ -417,7 +485,7 @@ struct InnerConnection(not Deinitable else "InnerConnection must be explicitly d
                 arrays.values.unsafe_ptr(),
                 arrays.lengths.unsafe_ptr(),
                 arrays.formats.unsafe_ptr(),
-                _TEXT_FORMAT,
+                _BINARY_FORMAT if binary else _TEXT_FORMAT,
             )
         )
 
@@ -618,6 +686,10 @@ struct InnerConnection(not Deinitable else "InnerConnection must be explicitly d
             PostgresError: If the statement can't be sent.
         """
         self.check_idle()
+        self._send_params(sql^, parameters)
+        self._start_chunks(1, chunk_size)
+
+    def _send_params(self, var sql: String, parameters: List[Parameter]) raises PostgresError:
         _check_no_nul(sql)
         var arrays = _ParameterArrays(parameters)
         var sent = PQsendQueryParams(
@@ -630,15 +702,19 @@ struct InnerConnection(not Deinitable else "InnerConnection must be explicitly d
             arrays.formats.unsafe_ptr(),
             _TEXT_FORMAT,
         )
-        self._start_chunks(sent, chunk_size)
+        if sent == 0:
+            raise PostgresError.from_connection(self._ptr)
 
-    def send_prepared(mut self, var name: String, parameters: List[Parameter], chunk_size: Int) raises PostgresError:
+    def send_prepared(
+        mut self, var name: String, parameters: List[Parameter], chunk_size: Int, *, binary: Bool = False
+    ) raises PostgresError:
         """Runs a prepared statement without waiting for its result. Read its results with `next_result()`.
 
         Args:
             name: The statement's name.
             parameters: The parameters.
             chunk_size: The maximum number of rows per result.
+            binary: Whether to return the rows in the binary format.
 
         Raises:
             PostgresError: If the statement can't be sent.
@@ -652,7 +728,7 @@ struct InnerConnection(not Deinitable else "InnerConnection must be explicitly d
             arrays.values.unsafe_ptr(),
             arrays.lengths.unsafe_ptr(),
             arrays.formats.unsafe_ptr(),
-            _TEXT_FORMAT,
+            _BINARY_FORMAT if binary else _TEXT_FORMAT,
         )
         self._start_chunks(sent, chunk_size)
 
@@ -863,7 +939,8 @@ struct InnerConnection(not Deinitable else "InnerConnection must be explicitly d
             self.interruptions += 1
 
     def _close_pending(mut self):
-        """Closes the statements that were dropped while the connection was busy."""
+        """Tidies up when the connection is idle again: closes the statements that were dropped while it was busy."""
+        self._set_nonblocking(False)
         # Still being busy here means that libpq ran out of memory.
         while len(self._pending_close) > 0 and not self.is_busy():
             try:
@@ -903,6 +980,45 @@ struct InnerConnection(not Deinitable else "InnerConnection must be explicitly d
         var error = PostgresError.from_result(ptr)
         PQclear(ptr)
         raise error^
+
+
+def _connect(var conninfo: String, *, wait: Bool) raises PostgresError -> MutExternalPointer[PGconn]:
+    """Opens a connection.
+
+    Args:
+        conninfo: A connection string or URI.
+        wait: Whether to wait until it is open. Otherwise, `PQconnectPoll` has to carry on.
+
+    Returns:
+        The connection.
+
+    Raises:
+        PostgresError: If connecting fails.
+    """
+    var dbname_key = String("dbname")
+    var encoding_key = String("client_encoding")
+    var encoding = String("UTF8")
+    var name_key = String("fallback_application_name")
+    var name = String("zou")
+    # An entry after `dbname` overrides what the connection string in it says: Mojo strings are UTF-8, so
+    # no other encoding would work.
+    var keys: List[_CStringOrNull] = [_ptr(dbname_key), _ptr(encoding_key), _ptr(name_key), None]
+    var values: List[_CStringOrNull] = [_ptr(conninfo), _ptr(encoding), _ptr(name), None]
+    var maybe: Optional[MutExternalPointer[PGconn]]
+    if wait:
+        maybe = PQconnectdbParams(keys.unsafe_ptr(), values.unsafe_ptr(), 1)
+    else:
+        maybe = PQconnectStartParams(keys.unsafe_ptr(), values.unsafe_ptr(), 1)
+    # The arrays hold untracked pointers, so keep the strings alive until here.
+    _ = (dbname_key^, encoding_key^, encoding^, name_key^, name^, conninfo^)
+    guard case .some(ptr) = maybe else:
+        raise PostgresError("out of memory")
+    var status = PQstatus(ptr)
+    if status == CONNECTION_BAD or (wait and status != CONNECTION_OK):
+        var error = PostgresError.from_connection(ptr)
+        PQfinish(ptr)
+        raise error^
+    return ptr
 
 
 def _check_no_nul(sql: String) raises PostgresError:

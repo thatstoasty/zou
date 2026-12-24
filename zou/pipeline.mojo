@@ -5,32 +5,13 @@ from zou.error import PostgresError, ZouError, _statement_error
 from zou.libpq.types import PQTRANS_IDLE
 from zou.placeholder import ParsedSql
 from zou.raw_statement import RawStatement
-from zou.result import RawResult
-from zou.row import Rows
+from zou.row import StatementResult
 from zou.sqlstate import SqlState
 from zou.statement import Statement
 
 
 comptime _MAX_REMEMBERED = 100
 """How many different statements a pipeline remembers, to prepare those that repeat."""
-
-
-struct PipelineResult(Movable):
-    """What one statement of a pipeline returned."""
-
-    var changes: Int64
-    """The number of rows the statement inserted, updated, deleted or returned."""
-    var rows: Rows
-    """The rows it returned, if it does that."""
-
-    def __init__(out self, var result: RawResult):
-        """Wraps a result.
-
-        Args:
-            result: The result.
-        """
-        self.changes = result.affected_rows()
-        self.rows = Rows(result^)
 
 
 struct _Repeated(Copyable):
@@ -125,14 +106,14 @@ struct _PipelineState[origin: MutOrigin](Movable):
             self.conn[].db.abandon_pipeline(undo=not self.in_transaction and len(self.queue) > 0)
         self.done = True
 
-    def sync(mut self, *, keep_results: Bool) raises ZouError -> List[PipelineResult]:
+    def sync(mut self, *, keep_results: Bool) raises ZouError -> List[StatementResult]:
         """See `Pipeline.sync()`."""
         self.check_open()
         self.failed = None
         var queue = self.queue^
         self.queue = List[_Queued]()
         self.statement_count = 0
-        var results = List[PipelineResult]()
+        var results = List[StatementResult]()
         var changes = Int64(0)
         var error = Optional[ZouError](None)
         try:
@@ -144,7 +125,7 @@ struct _PipelineState[origin: MutOrigin](Movable):
                     if result and not queued.is_preparation:
                         changes += result.value().affected_rows()
                         if keep_results:
-                            results.append(PipelineResult(result.take()))
+                            results.append(StatementResult(result.take()))
                 except e:
                     if self.conn[].db.is_closed():
                         raise e^
@@ -270,7 +251,7 @@ struct Pipeline[origin: MutOrigin](ImplicitlyCopyable):
                 statement.name = name.copy()
             else:
                 name = statement.name.copy()
-        elif len(state.statements) < _MAX_REMEMBERED:
+        elif conn._prepares and len(state.statements) < _MAX_REMEMBERED:
             state.positions[sql^] = len(state.statements)
             state.statements.append(_Repeated(parsed))
 
@@ -279,7 +260,7 @@ struct Pipeline[origin: MutOrigin](ImplicitlyCopyable):
         state.statement_count += 1
         return state.statement_count - 1
 
-    def sync(mut self) raises ZouError -> List[PipelineResult]:
+    def sync(mut self) raises ZouError -> List[StatementResult]:
         """Waits until the statements queued since the last `sync()` have run, and commits them unless a transaction
         is open.
 

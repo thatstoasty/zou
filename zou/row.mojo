@@ -1089,3 +1089,21 @@ struct TypedRows[T: MoveDestructible, R: RowSource = Rows](FallibleIterator):
         while self._advance():
             result.append(self._current())
         return result^
+
+
+struct StatementResult(Movable):
+    """What a statement returned, whether that is rows or not."""
+
+    var changes: Int64
+    """The number of rows the statement inserted, updated, deleted or returned."""
+    var rows: Rows
+    """The rows it returned, if it does that."""
+
+    def __init__(out self, var result: RawResult):
+        """Wraps a result.
+
+        Args:
+            result: The result.
+        """
+        self.changes = result.affected_rows()
+        self.rows = Rows(result^)

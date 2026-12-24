@@ -1,7 +1,7 @@
 """Query result functions."""
-from std.ffi import c_char, c_int, c_size_t
+from std.ffi import c_char, c_int, c_size_t, external_call
 from zou.libpq.api import libpq
-from zou.libpq.types import ImmExternalPointer, MutExternalPointer, Oid, PGresult
+from zou.libpq.types import LIBPQ_LINK_STATIC, ImmExternalPointer, MutExternalPointer, Oid, PGresult
 
 
 def PQclear(
@@ -12,7 +12,10 @@ def PQclear(
     Args:
         res: The result.
     """
-    _ = libpq()._PQclear(res)
+    comptime if LIBPQ_LINK_STATIC:
+        _ = external_call["PQclear", NoneType](res)
+    else:
+        _ = libpq()._PQclear(res)
 
 
 def PQresultStatus(
@@ -26,7 +29,10 @@ def PQresultStatus(
     Returns:
         A `PGRES_*` code.
     """
-    return libpq()._PQresultStatus(res)
+    comptime if LIBPQ_LINK_STATIC:
+        return external_call["PQresultStatus", c_int](res)
+    else:
+        return libpq()._PQresultStatus(res)
 
 
 def PQresultErrorMessage(
@@ -40,7 +46,10 @@ def PQresultErrorMessage(
     Returns:
         The message, empty if there was no error. Owned by the result.
     """
-    return libpq()._PQresultErrorMessage(res)
+    comptime if LIBPQ_LINK_STATIC:
+        return external_call["PQresultErrorMessage", ImmExternalPointer[c_char]](res)
+    else:
+        return libpq()._PQresultErrorMessage(res)
 
 
 def PQresultErrorField(
@@ -56,7 +65,10 @@ def PQresultErrorField(
     Returns:
         The field, or NULL if the report does not have it. Owned by the result.
     """
-    return libpq()._PQresultErrorField(res, fieldcode)
+    comptime if LIBPQ_LINK_STATIC:
+        return external_call["PQresultErrorField", Optional[ImmExternalPointer[c_char]]](res, fieldcode)
+    else:
+        return libpq()._PQresultErrorField(res, fieldcode)
 
 
 def PQntuples(
@@ -70,7 +82,10 @@ def PQntuples(
     Returns:
         The number of rows.
     """
-    return libpq()._PQntuples(res)
+    comptime if LIBPQ_LINK_STATIC:
+        return external_call["PQntuples", c_int](res)
+    else:
+        return libpq()._PQntuples(res)
 
 
 def PQnfields(
@@ -84,7 +99,10 @@ def PQnfields(
     Returns:
         The number of columns.
     """
-    return libpq()._PQnfields(res)
+    comptime if LIBPQ_LINK_STATIC:
+        return external_call["PQnfields", c_int](res)
+    else:
+        return libpq()._PQnfields(res)
 
 
 def PQfname(
@@ -100,7 +118,10 @@ def PQfname(
     Returns:
         The name, or NULL if the column is out of range. Owned by the result.
     """
-    return libpq()._PQfname(res, field_num)
+    comptime if LIBPQ_LINK_STATIC:
+        return external_call["PQfname", Optional[ImmExternalPointer[c_char]]](res, field_num)
+    else:
+        return libpq()._PQfname(res, field_num)
 
 
 def PQftype(
@@ -116,7 +137,10 @@ def PQftype(
     Returns:
         The OID.
     """
-    return libpq()._PQftype(res, field_num)
+    comptime if LIBPQ_LINK_STATIC:
+        return external_call["PQftype", Oid](res, field_num)
+    else:
+        return libpq()._PQftype(res, field_num)
 
 
 def PQgetvalue(
@@ -134,7 +158,10 @@ def PQgetvalue(
     Returns:
         The value, empty for a SQL NULL. Owned by the result.
     """
-    return libpq()._PQgetvalue(res, tup_num, field_num)
+    comptime if LIBPQ_LINK_STATIC:
+        return external_call["PQgetvalue", ImmExternalPointer[c_char]](res, tup_num, field_num)
+    else:
+        return libpq()._PQgetvalue(res, tup_num, field_num)
 
 
 def PQgetisnull(
@@ -152,7 +179,10 @@ def PQgetisnull(
     Returns:
         1 if it is NULL, otherwise 0.
     """
-    return libpq()._PQgetisnull(res, tup_num, field_num)
+    comptime if LIBPQ_LINK_STATIC:
+        return external_call["PQgetisnull", c_int](res, tup_num, field_num)
+    else:
+        return libpq()._PQgetisnull(res, tup_num, field_num)
 
 
 def PQgetlength(
@@ -170,7 +200,10 @@ def PQgetlength(
     Returns:
         The length in bytes, without the terminating NUL.
     """
-    return libpq()._PQgetlength(res, tup_num, field_num)
+    comptime if LIBPQ_LINK_STATIC:
+        return external_call["PQgetlength", c_int](res, tup_num, field_num)
+    else:
+        return libpq()._PQgetlength(res, tup_num, field_num)
 
 
 def PQcmdStatus(
@@ -184,7 +217,10 @@ def PQcmdStatus(
     Returns:
         The tag. Owned by the result.
     """
-    return libpq()._PQcmdStatus(res)
+    comptime if LIBPQ_LINK_STATIC:
+        return external_call["PQcmdStatus", ImmExternalPointer[c_char]](res)
+    else:
+        return libpq()._PQcmdStatus(res)
 
 
 def PQcmdTuples(
@@ -198,7 +234,10 @@ def PQcmdTuples(
     Returns:
         The number as text, empty for commands that do not have one. Owned by the result.
     """
-    return libpq()._PQcmdTuples(res)
+    comptime if LIBPQ_LINK_STATIC:
+        return external_call["PQcmdTuples", ImmExternalPointer[c_char]](res)
+    else:
+        return libpq()._PQcmdTuples(res)
 
 
 def PQunescapeBytea(
@@ -214,7 +253,10 @@ def PQunescapeBytea(
     Returns:
         The bytes, which must be freed with `PQfreemem`, or NULL on failure.
     """
-    return libpq()._PQunescapeBytea(strtext, retbuflen)
+    comptime if LIBPQ_LINK_STATIC:
+        return external_call["PQunescapeBytea", Optional[MutExternalPointer[Byte]]](strtext, retbuflen)
+    else:
+        return libpq()._PQunescapeBytea(strtext, retbuflen)
 
 
 def PQfreemem(
@@ -225,11 +267,14 @@ def PQfreemem(
     Args:
         ptr: The memory.
     """
-    _ = libpq()._PQfreemem(ptr)
+    comptime if LIBPQ_LINK_STATIC:
+        _ = external_call["PQfreemem", NoneType](ptr)
+    else:
+        _ = libpq()._PQfreemem(ptr)
 
 
 def PQbinaryTuples(res: ImmPointer[PGresult, _]) -> c_int:
-    """Returns whether a COPY that has started uses the binary format.
+    """Returns whether the values, or the data of a COPY that has started, are in the binary format.
 
     Args:
         res: The result with a COPY status.
@@ -237,4 +282,55 @@ def PQbinaryTuples(res: ImmPointer[PGresult, _]) -> c_int:
     Returns:
         1 for binary, 0 for any text format.
     """
-    return libpq()._PQbinaryTuples(res)
+    comptime if LIBPQ_LINK_STATIC:
+        return external_call["PQbinaryTuples", c_int](res)
+    else:
+        return libpq()._PQbinaryTuples(res)
+
+
+def PQftable(res: ImmPointer[PGresult, _], field_num: c_int) -> Oid:
+    """Returns the table a column was read from.
+
+    Args:
+        res: The result.
+        field_num: The 0-based column number.
+
+    Returns:
+        The table's OID, or 0 if the column is not simply that of a table.
+    """
+    comptime if LIBPQ_LINK_STATIC:
+        return external_call["PQftable", Oid](res, field_num)
+    else:
+        return libpq()._PQftable(res, field_num)
+
+
+def PQftablecol(res: ImmPointer[PGresult, _], field_num: c_int) -> c_int:
+    """Returns which column of its table a column was read from.
+
+    Args:
+        res: The result.
+        field_num: The 0-based column number.
+
+    Returns:
+        The 1-based number of the table's column, or 0 if the column is not simply that of a table.
+    """
+    comptime if LIBPQ_LINK_STATIC:
+        return external_call["PQftablecol", c_int](res, field_num)
+    else:
+        return libpq()._PQftablecol(res, field_num)
+
+
+def PQfmod(res: ImmPointer[PGresult, _], field_num: c_int) -> c_int:
+    """Returns the type modifier of a column, such as the length of a `varchar(20)`.
+
+    Args:
+        res: The result.
+        field_num: The 0-based column number.
+
+    Returns:
+        The modifier, whose meaning depends on the type, or -1 if there is none.
+    """
+    comptime if LIBPQ_LINK_STATIC:
+        return external_call["PQfmod", c_int](res, field_num)
+    else:
+        return libpq()._PQfmod(res, field_num)

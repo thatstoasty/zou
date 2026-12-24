@@ -2,7 +2,7 @@
 from zou.error import PostgresError
 from zou.inner_connection import InnerConnection, Parameter
 from zou.placeholder import ParsedSql
-from zou.result import Column
+from zou.result import Column, _prefers_binary
 
 
 struct RawStatement(
@@ -16,6 +16,8 @@ struct RawStatement(
     """The SQL."""
     var columns: List[Column]
     """The columns the statement returned when it was prepared; empty for an unprepared statement."""
+    var binary: Bool
+    """Whether to ask for the rows in the binary format. Only a prepared statement's columns are known in time."""
     var parameters: List[Parameter]
     """The bound parameters. They start out as NULL and keep their value until bound again."""
 
@@ -33,6 +35,7 @@ struct RawStatement(
             columns: The columns it returns, if it is prepared.
         """
         self.name = name^
+        self.binary = _prefers_binary(columns)
         self.columns = columns^
         self.parameters = List[Parameter]()
         for _ in range(parsed.parameter_count):
@@ -70,6 +73,7 @@ struct RawStatement(
         conn.close_prepared(old^)
         var description = conn.prepare(self.name.copy(), self.parsed.sql.copy())
         self.columns = description.columns.copy()
+        self.binary = _prefers_binary(self.columns)
 
     def forget(deinit self):
         """Drops the statement without telling the server, which closes it when the connection ends."""

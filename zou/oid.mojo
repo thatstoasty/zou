@@ -16,6 +16,14 @@ comptime TEXT_OID: Oid = 25
 """`text`."""
 comptime OID_OID: Oid = 26
 """`oid`."""
+comptime NAME_OID: Oid = 19
+"""`name`."""
+comptime JSON_OID: Oid = 114
+"""`json`."""
+comptime BPCHAR_OID: Oid = 1042
+"""`char(n)`."""
+comptime VARCHAR_OID: Oid = 1043
+"""`varchar`."""
 comptime FLOAT4_OID: Oid = 700
 """`real`."""
 comptime FLOAT8_OID: Oid = 701

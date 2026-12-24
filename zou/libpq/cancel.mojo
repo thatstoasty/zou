@@ -1,7 +1,7 @@
 """Functions that cancel a running command. All are new in libpq 17."""
-from std.ffi import c_char, c_int
+from std.ffi import c_char, c_int, external_call
 from zou.libpq.api import libpq
-from zou.libpq.types import ImmExternalPointer, MutExternalPointer, PGcancelConn, PGconn
+from zou.libpq.types import LIBPQ_LINK_STATIC, ImmExternalPointer, MutExternalPointer, PGcancelConn, PGconn
 
 
 def PQcancelCreate(conn: MutPointer[PGconn, _]) -> Optional[MutExternalPointer[PGcancelConn]]:
@@ -13,7 +13,10 @@ def PQcancelCreate(conn: MutPointer[PGconn, _]) -> Optional[MutExternalPointer[P
     Returns:
         What to cancel with. It must be passed to `PQcancelFinish`, even if its status is `CONNECTION_BAD`. NULL if out of memory.
     """
-    return libpq()._PQcancelCreate(conn)
+    comptime if LIBPQ_LINK_STATIC:
+        return external_call["PQcancelCreate", Optional[MutExternalPointer[PGcancelConn]]](conn)
+    else:
+        return libpq()._PQcancelCreate(conn)
 
 
 def PQcancelBlocking(cancelConn: MutPointer[PGcancelConn, _]) -> c_int:
@@ -25,7 +28,10 @@ def PQcancelBlocking(cancelConn: MutPointer[PGcancelConn, _]) -> c_int:
     Returns:
         1 if the request was sent, 0 on error.
     """
-    return libpq()._PQcancelBlocking(cancelConn)
+    comptime if LIBPQ_LINK_STATIC:
+        return external_call["PQcancelBlocking", c_int](cancelConn)
+    else:
+        return libpq()._PQcancelBlocking(cancelConn)
 
 
 def PQcancelStatus(cancelConn: MutPointer[PGcancelConn, _]) -> c_int:
@@ -37,7 +43,10 @@ def PQcancelStatus(cancelConn: MutPointer[PGcancelConn, _]) -> c_int:
     Returns:
         A `CONNECTION_*` code.
     """
-    return libpq()._PQcancelStatus(cancelConn)
+    comptime if LIBPQ_LINK_STATIC:
+        return external_call["PQcancelStatus", c_int](cancelConn)
+    else:
+        return libpq()._PQcancelStatus(cancelConn)
 
 
 def PQcancelErrorMessage(cancelConn: MutPointer[PGcancelConn, _]) -> ImmExternalPointer[c_char]:
@@ -49,7 +58,10 @@ def PQcancelErrorMessage(cancelConn: MutPointer[PGcancelConn, _]) -> ImmExternal
     Returns:
         The message, empty if there was no error.
     """
-    return libpq()._PQcancelErrorMessage(cancelConn)
+    comptime if LIBPQ_LINK_STATIC:
+        return external_call["PQcancelErrorMessage", ImmExternalPointer[c_char]](cancelConn)
+    else:
+        return libpq()._PQcancelErrorMessage(cancelConn)
 
 
 def PQcancelReset(cancelConn: MutPointer[PGcancelConn, _]):
@@ -58,7 +70,10 @@ def PQcancelReset(cancelConn: MutPointer[PGcancelConn, _]):
     Args:
         cancelConn: What to cancel with.
     """
-    _ = libpq()._PQcancelReset(cancelConn)
+    comptime if LIBPQ_LINK_STATIC:
+        _ = external_call["PQcancelReset", NoneType](cancelConn)
+    else:
+        _ = libpq()._PQcancelReset(cancelConn)
 
 
 def PQcancelFinish(cancelConn: MutPointer[PGcancelConn, _]):
@@ -67,4 +82,7 @@ def PQcancelFinish(cancelConn: MutPointer[PGcancelConn, _]):
     Args:
         cancelConn: What to cancel with.
     """
-    _ = libpq()._PQcancelFinish(cancelConn)
+    comptime if LIBPQ_LINK_STATIC:
+        _ = external_call["PQcancelFinish", NoneType](cancelConn)
+    else:
+        _ = libpq()._PQcancelFinish(cancelConn)

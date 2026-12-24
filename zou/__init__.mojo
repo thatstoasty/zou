@@ -4,19 +4,23 @@
 from std.prelude import SIMD, Array, Bool, Dict, Int, List, NoneType, Optional, Span, String, StringSpan, Tuple, UInt
 from zou.bind import BindIndex
 from zou.cancel import CancelHandle
+from zou.column import ColumnMetadata, ColumnSource
 from zou.connection import Connection
 from zou.copy import CopyIn, CopyOut, CopyRow
 from zou.cursor import Cursor
 from zou.enums import DataType
 from zou.error import PostgresError, ZouError
+from zou.large_object import LargeObject, SeekFrom
 from zou.notice import Notice
 from zou.notification import Notification
 from zou.params import Params
+from zou.pending import PendingConnection, PendingQuery, wait_any
 from zou.ping import ServerStatus, ping
-from zou.pipeline import Pipeline, PipelineResult
+from zou.pipeline import Pipeline
 from zou.placeholder import PlaceholderStyle
+from zou.pool import ConnectionPool
 from zou.result import Column
-from zou.row import MappedRows, Row, RowIndex, Rows
+from zou.row import MappedRows, Row, RowIndex, Rows, StatementResult
 from zou.sqlstate import SqlState
 from zou.statement import Statement
 from zou.stream import RowStream

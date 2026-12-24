@@ -20,6 +20,9 @@
 - **Arrays**: `List` as a parameter, e.g. for `= ANY($1)`, and as a column
 - **LISTEN / NOTIFY**: Exchange messages between connections
 - **Cancellation**: Stop a running statement
+- **Connection Pool**: Share connections between threads
+- **Nonblocking Queries**: Wait for many connections on one thread
+- **Large Objects**: Read and write parts of files kept in the database
 - **Transactions**: Isolation levels, read-only and deferrable transactions
 - **Savepoints**: Nested savepoints for fine-grained rollback control
 - **Notices**: Handle the server's notices and warnings
@@ -67,6 +70,19 @@ pixi add zou --path ./path/to/zou
 1. **Compilation argument**: `mojo -D LIBPQ_PATH=/usr/lib/x86_64-linux-gnu/libpq.so.5 -I . my_app.mojo`
 2. **Environment variable**: `export LIBPQ_PATH=/opt/homebrew/opt/libpq/lib/libpq.dylib`
 3. **Default path**: `$CONDA_PREFIX/lib/libpq.dylib` or `.so`, which `pixi run` sets up for you
+
+### Linking libpq Statically
+
+With `-D LIBPQ_STATIC`, libpq becomes part of your program, which then doesn't need it installed. This takes `mojo build`, as `mojo run` can't link archives:
+
+```bash
+LIB=$CONDA_PREFIX/lib
+mojo build -D LIBPQ_STATIC my_app.mojo \
+    -Xlinker $LIB/libpq.a -Xlinker $LIB/libpgcommon_shlib.a -Xlinker $LIB/libpgport_shlib.a \
+    -Xlinker -L$LIB -Xlinker -lssl -Xlinker -lcrypto -Xlinker -lgssapi_krb5 -Xlinker -lldap
+```
+
+The archives from conda-forge still need the shared libraries of OpenSSL, Kerberos and LDAP. To do without those too, build libpq yourself without support for them, and leave out the last line.
 
 ## Quick Start
 
@@ -534,6 +550,89 @@ def main() raises:
 
 The statement fails with `SqlState.QUERY_CANCELED`, which aborts a transaction like any other error. A request that arrives too late does nothing, or hits the next statement.
 
+### Sharing Connections between Threads
+
+Opening a connection takes much longer than a query, and a connection can only be used by one thread at a time. A pool keeps connections open for whoever needs one next:
+
+```mojo
+from zou import ConnectionPool
+
+def main() raises:
+    var pool = ConnectionPool.open("postgresql://localhost:5432/postgres", size=5)
+    with pool.connection() as db:
+        print(db.one_column[Int]("SELECT 1"))
+    print(pool.idle_count())  # 1
+```
+
+`connection()` returns a normal `Connection`, which goes back to the pool when it is dropped. If all are in use, it waits, by default for up to 30 seconds. Copies of a pool are the same pool, so give each thread one.
+
+When a connection comes back, a transaction that is still open is rolled back. Settings made with `SET`, temporary tables and `LISTEN` stay; open the pool with `discard_all=True` to clear them each time, at the cost of a round trip and the cached statements. Connections that the server has closed are replaced.
+
+### Queries that Don't Block
+
+`start_query()` returns before the server has answered, so one thread can wait for several connections at once:
+
+```mojo
+from zou import Connection, PendingQuery, wait_any
+
+def main() raises:
+    var connections: List[Connection] = [Connection.open(), Connection.open()]
+    var queries = List[PendingQuery[origin_of(connections[0])]]()
+    for i in range(len(connections)):
+        queries.append(connections[i].start_query("SELECT $1::int, pg_sleep(0.1)", (i,)))
+
+    while case .some(i) = wait_any(queries):
+        var result = queries.pop(i).result()  # Raises the error if the query failed
+        print(result.rows.next().value().get[Int](0))
+```
+
+- **For a single query**, `query.wait(timeout=1.0)` returns whether it is done, and `query.is_ready()` checks without waiting. Its connection is busy until then.
+- **Dropping a query waits for it** and ignores its result. Use a `CancelHandle` to stop it.
+- **`Connection.start_open()`** opens a connection in the same way. Looking up a host name still blocks.
+- **With your own event loop**, watch `socket()` for what `wants_read()` and `wants_write()` say, and call `is_ready()` when it happens.
+
+### Large Objects
+
+A `bytea` column is the simplest place for files up to a few hundred megabytes. Larger ones can be stored as large objects, which are read and written in parts, within a transaction:
+
+```mojo
+from zou import Connection, SeekFrom
+
+def main() raises:
+    var db = Connection.open()
+    with db.transaction() as tx:
+        var oid = tx.create_large_object()  # Store this in a table
+        with tx.open_large_object(oid) as file:
+            file.write("hello world".as_bytes())
+            _ = file.seek(-5, SeekFrom.end)
+            print(String(from_utf8=file.read(5)))  # world
+        tx.delete_large_object(oid)
+        tx.commit()
+```
+
+### Column Metadata
+
+A prepared statement knows its columns before it runs, and can ask the server where they come from:
+
+```mojo
+from zou import Connection
+
+def main() raises:
+    var db = Connection.open()
+    db.execute_batch("CREATE TEMPORARY TABLE items (id SERIAL PRIMARY KEY, price NUMERIC(10, 2))")
+    var stmt = db.prepare("SELECT price AS cost FROM items")
+    print(stmt.column_name(0), stmt.column_decltype(0))  # cost numeric(10,2)
+    print(stmt.column_source(0).value().column)  # price
+    _ = stmt^
+    print(db.column_metadata("items", "id").primary_key)  # True
+```
+
+### Connection Poolers
+
+Behind PgBouncer in transaction mode, each transaction can run on a different server connection. What outlives a transaction then doesn't work: `LISTEN`, temporary tables and `SET`.
+
+Prepared statements work with PgBouncer 1.21 and later if its `max_prepared_statements` is not 0. For others, call `db.set_prepared_statements_enabled(False)`: `prepare()` and `prepare_cached()` then send the SQL along each time, and don't know a statement's columns before it runs. zou's tests check that nothing is prepared then, but don't run against PgBouncer itself.
+
 ### Lost Connections
 
 `db.is_closed()` tells whether the connection is known to be lost, which is noticed when a statement on it fails. `db.reset()` connects again with the same options. The new session starts afresh: temporary tables, settings made with `SET`, and `LISTEN` are gone, and prepared statements too, except that cached ones are prepared again when needed.
@@ -556,6 +655,8 @@ def main() raises:
 ```
 
 The cache holds 16 statements by default; change that with `set_prepared_statement_cache_capacity` (0 disables caching) and empty it with `flush_prepared_statement_cache`. Call `stmt^.discard()` to close a cached statement instead of returning it to the cache. If a schema change makes Postgres reject a cached statement ("cached plan must not change result type"), zou prepares it again. Inside a transaction that is impossible: the error is raised, and the statement leaves the cache.
+
+Prepared statements also read some results faster. If all columns are integers other than `oid`, `double precision`, `boolean`, `bytea`, `json` or strings, zou asks for them in binary, which more than halves the time for `bytea`. The values are the same either way.
 
 To run SQL just once, prefer `execute`, `one_row`, `maybe_one_row` and `one_column` on the connection. They take a single round trip.
 
@@ -650,6 +751,11 @@ Change the imports from `slight` to `zou`, and `Connection.open_in_memory()` to 
 | Errors | `SlightError`, `SqliteResult`, `sqlite_error()` | `ZouError`, `SqlState`, `postgres_error()` |
 | Stopping a statement | `db.interrupt()` | `db.cancel_handle().cancel()` |
 | `List[T]` as a value | Only `List[Byte]` | Also arrays |
+| `stmt.column_decltype()` | None for an expression | Every column has a type |
+| `stmt.column_source()` | `database`, `table`, `column` | `schema`, `table`, `column` |
+| `db.column_metadata()` | Takes a database | Takes a schema |
+| Incremental BLOB I/O | `Blob` | `LargeObject`, which is not a column's value but an object of its own |
+| Static linking | `-D SQLITE_STATIC` | `-D LIBPQ_STATIC` |
 | `close()` | Returns a result code | Returns nothing |
 | Column types | A column can hold values of any type | Every value has the column's type |
 | Booleans | Stored as 0 and 1 | `boolean`, though `Bool` reads integers too |
@@ -660,7 +766,9 @@ SQLite's own features (pragmas, custom functions, hooks, virtual tables, backups
 
 ## Development
 
-`pixi run all_tests` runs everything. The tests start a throwaway server in a temporary directory and never touch one you already run. To test against another server, set `ZOU_TEST_DATABASE_URL`.
+`pixi run all_tests` runs everything but `pixi run test_static`, the tests with libpq linked statically. The tests start a throwaway server in a temporary directory and never touch one you already run. To test against another server, set `ZOU_TEST_DATABASE_URL`.
+
+`pixi run benchmarks` measures common operations.
 
 See `examples/` for longer programs; `pixi run examples` runs them against a throwaway server.
 

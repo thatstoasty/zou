@@ -1,6 +1,8 @@
 """Connection to a Postgres server."""
+from std.memory import ArcPointer
 from zou.cache import StatementCache
 from zou.cancel import CancelHandle
+from zou.column import ColumnMetadata
 from zou.copy import CopyIn, CopyOut
 from zou.error import NoStatementError, PostgresError, PrepareError, SQLInputError, ZouError, _statement_error
 from zou.inner_connection import CopyFormat, InnerConnection, Parameter
@@ -8,10 +10,12 @@ from zou.libpq.types import PQTRANS_ACTIVE, PQTRANS_IDLE, PQTRANS_INERROR, PQTRA
 from zou.notice import Notice, NoticeHandler, NoticeHandlerFn
 from zou.notification import Notification
 from zou.params import Params
+from zou.pending import PendingConnection, PendingQuery
 from zou.pipeline import Pipeline
 from zou.placeholder import ParsedSql, PlaceholderStyle
+from zou.pool import _forget_one, _give_back, _PoolState
 from zou.raw_statement import RawStatement
-from zou.row import MappedRows, RowTransformFn, TypedRows
+from zou.row import MappedRows, Row, RowTransformFn, TypedRows
 from zou.sqlstate import SqlState
 from zou.statement import Statement
 from zou.stream import DEFAULT_CHUNK_SIZE, RowStream
@@ -19,6 +23,12 @@ from zou.transaction import IsolationLevel, Savepoint, Transaction, TransactionO
 from zou.types.from_sql import FromSQL
 from zou.types.value_ref import ValueRef
 from zou.util import MoveDestructible, quote_identifier
+
+
+def _to_column_metadata(row: Row) raises -> ColumnMetadata:
+    return ColumnMetadata(
+        row.get[String](0), row.get[Optional[String]](1), row.get[Bool](2), row.get[Bool](3), row.get[Bool](4)
+    )
 
 
 def _ignore_notice(notice: Notice):
@@ -38,6 +48,12 @@ struct Connection(Movable):
     """What `changes()` returns."""
     var _transaction_options: TransactionOptions
     """What `transaction()` uses for options it isn't given."""
+    var _prepares: Bool
+    """Whether `prepare()` prepares statements on the server."""
+    var transactions: Int
+    """How many transactions have been started. A `LargeObject` compares it to notice that its transaction is over."""
+    var _pool: Optional[ArcPointer[_PoolState]]
+    """The pool to go back to, if this came from one."""
 
     @staticmethod
     def open(out connection: Self, var conninfo: String = "") raises ZouError:
@@ -68,6 +84,23 @@ struct Connection(Movable):
         """
         connection = Self(InnerConnection(conninfo^))
 
+    @staticmethod
+    def start_open(var conninfo: String = "") raises PostgresError -> PendingConnection:
+        """Starts to open a connection without waiting for the server. See `PendingConnection`.
+
+        Looking up a host name still blocks, unless the connection string gives its address as `hostaddr`.
+
+        Args:
+            conninfo: The connection string or URI.
+
+        Returns:
+            The connection in the making.
+
+        Raises:
+            PostgresError: If the connection string is invalid. Other errors are raised by the pending connection.
+        """
+        return PendingConnection(conninfo^)
+
     def __init__(out self, var conn: InnerConnection):
         """Initialize a new connection with the given inner connection.
 
@@ -79,6 +112,9 @@ struct Connection(Movable):
         self._placeholder_style = PlaceholderStyle.native
         self._changes = 0
         self._transaction_options = TransactionOptions()
+        self._prepares = True
+        self.transactions = 0
+        self._pool = None
 
     def __init__(out self, var conninfo: String) raises ZouError:
         """Opens a new connection. See `open()`.
@@ -92,8 +128,12 @@ struct Connection(Movable):
         self = Connection.open(conninfo^)
 
     def __deinit__(deinit self):
-        """Closes the connection when it is deleted."""
-        self^.close()
+        """Closes the connection when it is deleted, or returns it to the pool it came from."""
+        if self._pool:
+            var pool = self._pool.take()
+            _give_back(pool, self^)
+        else:
+            self^.close()
 
     def __enter__(var self) -> Self:
         """Enter the context manager.
@@ -104,7 +144,12 @@ struct Connection(Movable):
         return self^
 
     def close(deinit self):
-        """Closes the connection. The server rolls back a transaction that is still open."""
+        """Closes the connection. The server rolls back a transaction that is still open.
+
+        One from a `ConnectionPool` is not returned to it; the pool opens a new one when needed.
+        """
+        if self._pool:
+            _forget_one(self._pool.value())
         self.cache^.forget()
         self.db^.close()
 
@@ -306,6 +351,8 @@ struct Connection(Movable):
             ZouError: See `prepare()`.
         """
         var parsed = self._parse(sql^)
+        if not self._prepares:
+            return RawStatement(parsed^)
         var name = self.db.next_statement_name()
         try:
             var description = self.db.prepare(name.copy(), parsed.sql.copy())
@@ -387,6 +434,8 @@ struct Connection(Movable):
             NoStatementError: If the SQL string contains no statement.
             MultipleStatementError: If multiple statements are found in the SQL string.
         """
+        if not self._prepares:
+            return self._unprepared(sql.copy())
         var key = String(sql.strip())
         var stmt = self._prepare_cached_raw(key)
         return Statement[origin_of(self)](Pointer(to=self), stmt^, key^)
@@ -471,6 +520,25 @@ struct Connection(Movable):
             style: The style. A new connection uses `PlaceholderStyle.native`.
         """
         self._placeholder_style = style
+
+    def set_prepared_statements_enabled(mut self, enabled: Bool):
+        """Sets whether `prepare()` and `prepare_cached()` create prepared statements on the server.
+
+        Turn them off behind a connection pooler that runs each transaction on any of its server connections, without
+        support for prepared statements. PgBouncer has that support from version 1.21 on, if its
+        `max_prepared_statements` is not 0, and then this isn't needed.
+
+        Statements are then sent along with each execution. `prepare()` doesn't contact the server, so mistakes in
+        the SQL are only reported when it is run, the columns aren't known before that (`column_count()` is 0), and
+        `execute()` only finds out that a statement returns rows after it has run. Existing statements stay as
+        they are.
+
+        Args:
+            enabled: Whether to prepare statements. They are by default.
+        """
+        self._prepares = enabled
+        if not enabled:
+            self.flush_prepared_statement_cache()
 
     def set_prepared_statement_cache_capacity(mut self, capacity: Int):
         """Sets how many idle statements `prepare_cached()` keeps.
@@ -850,6 +918,84 @@ struct Connection(Movable):
             PostgresError: If the connection is busy.
         """
         return Pipeline(Pointer(to=self))
+
+    def start_query[
+        P: AnyType, //
+    ](mut self, var sql: String, params: P = ()) raises ZouError -> PendingQuery[origin_of(self)]:
+        """Sends a statement without waiting for its result, so that one thread can wait for several connections.
+
+        The connection is busy until the result has been taken. See `PendingQuery`.
+
+        Parameters:
+            P: The type of the parameters to bind. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+
+        Args:
+            sql: The SQL statement. It can return rows, but not be a `COPY`.
+            params: The parameters to bind to the SQL statement. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+
+        Returns:
+            The query in progress.
+
+        Raises:
+            InvalidParameterCountError: If the number of parameters given doesn't match the statement.
+            PostgresError: If the connection is busy or lost. Errors in the statement are raised by the query.
+        """
+        return PendingQuery(Pointer(to=self), sql^, params)
+
+    def column_metadata(
+        mut self, table: String, column: String, schema: Optional[String] = None
+    ) raises ZouError -> ColumnMetadata:
+        """Returns how a column of a table or view was declared.
+
+        Args:
+            table: The name of the table, exactly as stored: unquoted names in SQL are stored in lower case.
+            column: The name of the column, exactly as stored.
+            schema: The schema to look in, or None for those on the search path.
+
+        Returns:
+            The column's type, collation and constraints.
+
+        Raises:
+            PostgresError: With the code `SqlState.UNDEFINED_COLUMN` if there is no such column.
+        """
+        comptime sql = """
+            SELECT
+                pg_catalog.format_type(a.atttypid, a.atttypmod),
+                l.collname,
+                a.attnotnull,
+                EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_index i
+                    WHERE i.indrelid = c.oid AND i.indisprimary AND a.attnum = ANY (i.indkey)
+                ),
+                -- A sequence that belongs to the column.
+                EXISTS (
+                    SELECT 1
+                    FROM pg_catalog.pg_depend d
+                    JOIN pg_catalog.pg_class s ON s.oid = d.objid AND s.relkind = 'S'
+                    WHERE d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass
+                        AND d.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass
+                        AND d.refobjid = c.oid
+                        AND d.refobjsubid = a.attnum
+                        AND d.deptype IN ('a', 'i')
+                )
+            FROM pg_catalog.pg_class c
+            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid
+            LEFT JOIN pg_catalog.pg_collation l ON l.oid = a.attcollation
+            WHERE c.relname = $1::text
+                AND a.attname = $2::text
+                AND c.relkind IN ('r', 'p', 'f', 'v', 'm')
+                AND a.attnum > 0
+                AND NOT a.attisdropped
+                AND CASE WHEN $3::text IS NULL THEN pg_catalog.pg_table_is_visible(c.oid)
+                    ELSE n.nspname = $3::text END
+        """
+        var found = self.maybe_one_row(String(sql), _to_column_metadata, (table, column, schema))
+        if not found:
+            raise PostgresError(
+                String(t'column "{column}" of relation "{table}" does not exist'), SqlState.UNDEFINED_COLUMN
+            )
+        return found.take()
 
     def table_exists(mut self, table: String, schema: Optional[String] = None) raises ZouError -> Bool:
         """Check if a table, partitioned table or foreign table exists.

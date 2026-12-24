@@ -28,4 +28,12 @@ Requires Mojo 1.3.0 and libpq 17.
 - `is_closed()`, `reset()` and `ping()`.
 - `prepare()` and `prepare_cached()` on `Transaction` and `Savepoint`.
 - Cached statements are prepared again after a schema change.
+- `ConnectionPool`, to share connections between threads.
+- `start_query()`, `Connection.start_open()` and `wait_any()`, which don't block the thread.
+- `LargeObject`, to read and write parts of large objects.
+- `column_decltype()`, `column_source()` and `column_metadata()`.
+- `set_prepared_statements_enabled()`, for connection poolers without support for prepared statements.
+- Prepared statements return binary results when that gives the same values faster.
+- `-D LIBPQ_STATIC`, to link libpq statically.
+- Benchmarks.
 - `ZouError` and `SqlState`.

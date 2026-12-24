@@ -1,7 +1,7 @@
 """Command execution functions."""
-from std.ffi import c_char, c_int
+from std.ffi import c_char, c_int, external_call
 from zou.libpq.api import libpq
-from zou.libpq.types import ImmExternalPointer, MutExternalPointer, Oid, PGconn, PGresult
+from zou.libpq.types import LIBPQ_LINK_STATIC, ImmExternalPointer, MutExternalPointer, Oid, PGconn, PGresult
 
 
 def PQexec(
@@ -17,7 +17,10 @@ def PQexec(
     Returns:
         The result of the last command run, or NULL if out of memory or the command could not be sent.
     """
-    return libpq()._PQexec(conn, query)
+    comptime if LIBPQ_LINK_STATIC:
+        return external_call["PQexec", Optional[MutExternalPointer[PGresult]]](conn, query)
+    else:
+        return libpq()._PQexec(conn, query)
 
 
 def PQexecParams(
@@ -45,9 +48,14 @@ def PQexecParams(
     Returns:
         The result, or NULL if out of memory or the command could not be sent.
     """
-    return libpq()._PQexecParams(
-        conn, command, nParams, paramTypes, paramValues, paramLengths, paramFormats, resultFormat
-    )
+    comptime if LIBPQ_LINK_STATIC:
+        return external_call["PQexecParams", Optional[MutExternalPointer[PGresult]]](
+            conn, command, nParams, paramTypes, paramValues, paramLengths, paramFormats, resultFormat
+        )
+    else:
+        return libpq()._PQexecParams(
+            conn, command, nParams, paramTypes, paramValues, paramLengths, paramFormats, resultFormat
+        )
 
 
 def PQprepare(
@@ -69,7 +77,12 @@ def PQprepare(
     Returns:
         A result saying whether it worked, or NULL if out of memory or the command could not be sent.
     """
-    return libpq()._PQprepare(conn, stmtName, query, nParams, paramTypes)
+    comptime if LIBPQ_LINK_STATIC:
+        return external_call["PQprepare", Optional[MutExternalPointer[PGresult]]](
+            conn, stmtName, query, nParams, paramTypes
+        )
+    else:
+        return libpq()._PQprepare(conn, stmtName, query, nParams, paramTypes)
 
 
 def PQexecPrepared(
@@ -95,7 +108,12 @@ def PQexecPrepared(
     Returns:
         The result, or NULL if out of memory or the command could not be sent.
     """
-    return libpq()._PQexecPrepared(conn, stmtName, nParams, paramValues, paramLengths, paramFormats, resultFormat)
+    comptime if LIBPQ_LINK_STATIC:
+        return external_call["PQexecPrepared", Optional[MutExternalPointer[PGresult]]](
+            conn, stmtName, nParams, paramValues, paramLengths, paramFormats, resultFormat
+        )
+    else:
+        return libpq()._PQexecPrepared(conn, stmtName, nParams, paramValues, paramLengths, paramFormats, resultFormat)
 
 
 def PQdescribePrepared(
@@ -111,7 +129,10 @@ def PQdescribePrepared(
     Returns:
         A result with column metadata but no rows, or NULL if the command could not be sent.
     """
-    return libpq()._PQdescribePrepared(conn, stmtName)
+    comptime if LIBPQ_LINK_STATIC:
+        return external_call["PQdescribePrepared", Optional[MutExternalPointer[PGresult]]](conn, stmtName)
+    else:
+        return libpq()._PQdescribePrepared(conn, stmtName)
 
 
 def PQclosePrepared(
@@ -127,7 +148,10 @@ def PQclosePrepared(
     Returns:
         A result saying whether it worked, or NULL if the command could not be sent.
     """
-    return libpq()._PQclosePrepared(conn, stmtName)
+    comptime if LIBPQ_LINK_STATIC:
+        return external_call["PQclosePrepared", Optional[MutExternalPointer[PGresult]]](conn, stmtName)
+    else:
+        return libpq()._PQclosePrepared(conn, stmtName)
 
 
 def PQsendQueryParams(
@@ -155,9 +179,14 @@ def PQsendQueryParams(
     Returns:
         1 if the command was sent, 0 if not. Read its results with `PQgetResult`.
     """
-    return libpq()._PQsendQueryParams(
-        conn, command, nParams, paramTypes, paramValues, paramLengths, paramFormats, resultFormat
-    )
+    comptime if LIBPQ_LINK_STATIC:
+        return external_call["PQsendQueryParams", c_int](
+            conn, command, nParams, paramTypes, paramValues, paramLengths, paramFormats, resultFormat
+        )
+    else:
+        return libpq()._PQsendQueryParams(
+            conn, command, nParams, paramTypes, paramValues, paramLengths, paramFormats, resultFormat
+        )
 
 
 def PQsendQueryPrepared(
@@ -183,7 +212,14 @@ def PQsendQueryPrepared(
     Returns:
         1 if the command was sent, 0 if not. Read its results with `PQgetResult`.
     """
-    return libpq()._PQsendQueryPrepared(conn, stmtName, nParams, paramValues, paramLengths, paramFormats, resultFormat)
+    comptime if LIBPQ_LINK_STATIC:
+        return external_call["PQsendQueryPrepared", c_int](
+            conn, stmtName, nParams, paramValues, paramLengths, paramFormats, resultFormat
+        )
+    else:
+        return libpq()._PQsendQueryPrepared(
+            conn, stmtName, nParams, paramValues, paramLengths, paramFormats, resultFormat
+        )
 
 
 def PQsetChunkedRowsMode(conn: MutPointer[PGconn, _], chunkSize: c_int) -> c_int:
@@ -196,7 +232,10 @@ def PQsetChunkedRowsMode(conn: MutPointer[PGconn, _], chunkSize: c_int) -> c_int
     Returns:
         1 if the mode was set, 0 if this was not called right after sending a command.
     """
-    return libpq()._PQsetChunkedRowsMode(conn, chunkSize)
+    comptime if LIBPQ_LINK_STATIC:
+        return external_call["PQsetChunkedRowsMode", c_int](conn, chunkSize)
+    else:
+        return libpq()._PQsetChunkedRowsMode(conn, chunkSize)
 
 
 def PQgetResult(conn: MutPointer[PGconn, _]) -> Optional[MutExternalPointer[PGresult]]:
@@ -208,7 +247,10 @@ def PQgetResult(conn: MutPointer[PGconn, _]) -> Optional[MutExternalPointer[PGre
     Returns:
         The next result, or NULL once the command is done and the connection is ready for another one.
     """
-    return libpq()._PQgetResult(conn)
+    comptime if LIBPQ_LINK_STATIC:
+        return external_call["PQgetResult", Optional[MutExternalPointer[PGresult]]](conn)
+    else:
+        return libpq()._PQgetResult(conn)
 
 
 def PQputCopyData(conn: MutPointer[PGconn, _], buffer: ImmPointer[Byte, _], nbytes: c_int) -> c_int:
@@ -222,7 +264,10 @@ def PQputCopyData(conn: MutPointer[PGconn, _], buffer: ImmPointer[Byte, _], nbyt
     Returns:
         1 if the data was sent or queued, -1 on error. An error in the data itself is only reported at the end.
     """
-    return libpq()._PQputCopyData(conn, buffer, nbytes)
+    comptime if LIBPQ_LINK_STATIC:
+        return external_call["PQputCopyData", c_int](conn, buffer, nbytes)
+    else:
+        return libpq()._PQputCopyData(conn, buffer, nbytes)
 
 
 def PQputCopyEnd(conn: MutPointer[PGconn, _], errormsg: Optional[ImmExternalPointer[c_char]]) -> c_int:
@@ -235,7 +280,10 @@ def PQputCopyEnd(conn: MutPointer[PGconn, _], errormsg: Optional[ImmExternalPoin
     Returns:
         1 if the end was sent or queued, -1 on error.
     """
-    return libpq()._PQputCopyEnd(conn, errormsg)
+    comptime if LIBPQ_LINK_STATIC:
+        return external_call["PQputCopyEnd", c_int](conn, errormsg)
+    else:
+        return libpq()._PQputCopyEnd(conn, errormsg)
 
 
 def PQgetCopyData(
@@ -251,7 +299,10 @@ def PQgetCopyData(
     Returns:
         The length of the data, -1 once the COPY is done (its result then follows), or -2 on error.
     """
-    return libpq()._PQgetCopyData(conn, buffer, is_async)
+    comptime if LIBPQ_LINK_STATIC:
+        return external_call["PQgetCopyData", c_int](conn, buffer, is_async)
+    else:
+        return libpq()._PQgetCopyData(conn, buffer, is_async)
 
 
 def PQclosePortal(conn: MutPointer[PGconn, _], portal: ImmPointer[c_char, _]) -> Optional[MutExternalPointer[PGresult]]:
@@ -264,7 +315,10 @@ def PQclosePortal(conn: MutPointer[PGconn, _], portal: ImmPointer[c_char, _]) ->
     Returns:
         The result, or NULL if the command could not be sent.
     """
-    return libpq()._PQclosePortal(conn, portal)
+    comptime if LIBPQ_LINK_STATIC:
+        return external_call["PQclosePortal", Optional[MutExternalPointer[PGresult]]](conn, portal)
+    else:
+        return libpq()._PQclosePortal(conn, portal)
 
 
 def PQsendPrepare(
@@ -286,7 +340,10 @@ def PQsendPrepare(
     Returns:
         1 if the command was sent, 0 if not.
     """
-    return libpq()._PQsendPrepare(conn, stmtName, query, nParams, paramTypes)
+    comptime if LIBPQ_LINK_STATIC:
+        return external_call["PQsendPrepare", c_int](conn, stmtName, query, nParams, paramTypes)
+    else:
+        return libpq()._PQsendPrepare(conn, stmtName, query, nParams, paramTypes)
 
 
 def PQenterPipelineMode(conn: MutPointer[PGconn, _]) -> c_int:
@@ -298,7 +355,10 @@ def PQenterPipelineMode(conn: MutPointer[PGconn, _]) -> c_int:
     Returns:
         1 on success, 0 if the connection is not idle.
     """
-    return libpq()._PQenterPipelineMode(conn)
+    comptime if LIBPQ_LINK_STATIC:
+        return external_call["PQenterPipelineMode", c_int](conn)
+    else:
+        return libpq()._PQenterPipelineMode(conn)
 
 
 def PQexitPipelineMode(conn: MutPointer[PGconn, _]) -> c_int:
@@ -310,7 +370,10 @@ def PQexitPipelineMode(conn: MutPointer[PGconn, _]) -> c_int:
     Returns:
         1 on success, 0 if there are still results to read.
     """
-    return libpq()._PQexitPipelineMode(conn)
+    comptime if LIBPQ_LINK_STATIC:
+        return external_call["PQexitPipelineMode", c_int](conn)
+    else:
+        return libpq()._PQexitPipelineMode(conn)
 
 
 def PQpipelineSync(conn: MutPointer[PGconn, _]) -> c_int:
@@ -322,7 +385,10 @@ def PQpipelineSync(conn: MutPointer[PGconn, _]) -> c_int:
     Returns:
         1 on success, 0 on error.
     """
-    return libpq()._PQpipelineSync(conn)
+    comptime if LIBPQ_LINK_STATIC:
+        return external_call["PQpipelineSync", c_int](conn)
+    else:
+        return libpq()._PQpipelineSync(conn)
 
 
 def PQpipelineStatus(conn: MutPointer[PGconn, _]) -> c_int:
@@ -334,4 +400,7 @@ def PQpipelineStatus(conn: MutPointer[PGconn, _]) -> c_int:
     Returns:
         `PQ_PIPELINE_OFF` if not, and another number if it is.
     """
-    return libpq()._PQpipelineStatus(conn)
+    comptime if LIBPQ_LINK_STATIC:
+        return external_call["PQpipelineStatus", c_int](conn)
+    else:
+        return libpq()._PQpipelineStatus(conn)

@@ -184,6 +184,22 @@ struct libpq_handle(Movable):
     """Cached `PQpipelineSync`."""
     var _PQpipelineStatus: _DLCallable[c_int, ImmUntrackedOrigin]
     """Cached `PQpipelineStatus`."""
+    var _PQconnectStartParams: _DLCallable[Optional[MutExternalPointer[PGconn]], ImmUntrackedOrigin]
+    """Cached `PQconnectStartParams`."""
+    var _PQconnectPoll: _DLCallable[c_int, ImmUntrackedOrigin]
+    """Cached `PQconnectPoll`."""
+    var _PQisBusy: _DLCallable[c_int, ImmUntrackedOrigin]
+    """Cached `PQisBusy`."""
+    var _PQflush: _DLCallable[c_int, ImmUntrackedOrigin]
+    """Cached `PQflush`."""
+    var _PQsetnonblocking: _DLCallable[c_int, ImmUntrackedOrigin]
+    """Cached `PQsetnonblocking`."""
+    var _PQftable: _DLCallable[Oid, ImmUntrackedOrigin]
+    """Cached `PQftable`."""
+    var _PQftablecol: _DLCallable[c_int, ImmUntrackedOrigin]
+    """Cached `PQftablecol`."""
+    var _PQfmod: _DLCallable[c_int, ImmUntrackedOrigin]
+    """Cached `PQfmod`."""
 
     def __init__(out self):
         """Loads libpq and resolves every function, aborting if that fails."""
@@ -252,5 +268,15 @@ struct libpq_handle(Movable):
             self._PQexitPipelineMode = _resolve[c_int](self.lib, "PQexitPipelineMode")
             self._PQpipelineSync = _resolve[c_int](self.lib, "PQpipelineSync")
             self._PQpipelineStatus = _resolve[c_int](self.lib, "PQpipelineStatus")
+            self._PQconnectStartParams = _resolve[Optional[MutExternalPointer[PGconn]]](
+                self.lib, "PQconnectStartParams"
+            )
+            self._PQconnectPoll = _resolve[c_int](self.lib, "PQconnectPoll")
+            self._PQisBusy = _resolve[c_int](self.lib, "PQisBusy")
+            self._PQflush = _resolve[c_int](self.lib, "PQflush")
+            self._PQsetnonblocking = _resolve[c_int](self.lib, "PQsetnonblocking")
+            self._PQftable = _resolve[Oid](self.lib, "PQftable")
+            self._PQftablecol = _resolve[c_int](self.lib, "PQftablecol")
+            self._PQfmod = _resolve[c_int](self.lib, "PQfmod")
         except e:
             os.abort(String(t"Failed to load libpq (17 or newer is required): {e}"))

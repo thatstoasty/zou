@@ -10,6 +10,7 @@ on:
       - pixi.toml
       - scripts/cabi_check.py
       - scripts/run_tests.mojo
+      - scripts/test_static.sh
       - scripts/with_postgres.py
 
 permissions:
@@ -54,3 +55,6 @@ jobs:
 
       - name: Test the precompiled package
         run: pixi run test_package
+
+      - name: Test with libpq linked statically
+        run: pixi run test_static test/test_connection.mojo test/test_types.mojo test/test_notices.mojo test/test_pipeline.mojo test/test_pending.mojo test/test_health.mojo test/test_copy.mojo

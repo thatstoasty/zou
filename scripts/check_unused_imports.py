@@ -34,7 +34,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_PATHS = ["zou", "test", "examples"]
+DEFAULT_PATHS = ["zou", "test", "examples", "benchmarks"]
 IDENT = r"[A-Za-z_][A-Za-z0-9_]*"
 KEEP_MARKER = "# keep-import"
 

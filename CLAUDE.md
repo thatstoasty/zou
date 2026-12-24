@@ -15,6 +15,8 @@ pixi run tests                  # every test/test_*.mojo, in parallel, against a
 pixi run all_tests              # tests + test_package + test_readme_examples + cabi_check
 pixi run test_package           # runs two test files against the precompiled package
 pixi run test_readme_examples   # compiles (does not run) the Mojo code blocks in README.md
+pixi run test_static            # every test with libpq linked statically; takes test files as arguments
+pixi run benchmarks             # benchmarks/run.mojo against a throwaway server
 pixi run cabi_check             # checks the constants in zou/libpq/types.mojo against libpq-fe.h
 pixi run examples               # runs examples/*.mojo against a throwaway server
 pixi run postgres_shell         # a shell with PGHOST etc. pointing at a throwaway server
@@ -47,16 +49,16 @@ zou/result.mojo             `RawResult`: owns a PGresult; decodes values by colu
 zou/inner_connection.mojo   `InnerConnection`: owns the PGconn
 zou/raw_statement.mojo      `RawStatement`: SQL, parameters, and the server-side statement's name
         ↓
-zou/{cancel,connection,copy,cursor,pipeline,statement,row,stream,transaction}.mojo   public API
+zou/{cancel,connection,copy,cursor,large_object,pending,pipeline,pool,statement,row,stream,transaction}.mojo   public API
 ```
 
-To add a libpq function: its field and loading in `handle.mojo`, a wrapper in the matching `zou/libpq/*.mojo`, then a safe method on `InnerConnection`, then the public method.
+To add a libpq function: its field and loading in `handle.mojo`, a wrapper in the matching `zou/libpq/*.mojo` with both branches (`external_call` if `LIBPQ_LINK_STATIC`, otherwise `libpq()`), then a safe method on `InnerConnection`, then the public method.
 
 ### Design decisions
 
 - **`query()` buffers its result; `stream()` holds one chunk.** `Row` shares ownership of the `RawResult`, a whole result or a chunk, so rows outlive the statement and connection and need no origin parameters.
-- **A busy connection refuses everything else.** While a stream, COPY or pipeline is open, another command would make libpq silently throw away the unread rows or abort the COPY, and the borrow checker doesn't prevent that. Every method of `InnerConnection` that sends something calls `check_idle()` first. Statements dropped meanwhile are closed afterwards (`_pending_close`). A transaction dropped meanwhile calls `interrupt()`, which makes the stream, COPY or pipeline raise.
-- **Values travel as text**, except `bytea` parameters, which are binary. Parameters are sent without a type, so the server infers it. Results are decoded by column OID (`DataType.from_oid`); a type without a case is text.
+- **A busy connection refuses everything else.** While a stream, COPY, pipeline or `PendingQuery` is open, another command would make libpq silently throw away the unread rows or abort the COPY, and the borrow checker doesn't prevent that. Every method of `InnerConnection` that sends something calls `check_idle()` first. Statements dropped meanwhile are closed afterwards (`_pending_close`). A transaction dropped meanwhile calls `interrupt()`, which makes the stream, COPY or pipeline raise.
+- **Values travel as text**, except `bytea` parameters and some results, which are binary. A prepared statement asks for binary results if `_prefers_binary()` (`zou/result.mojo`) allows it: one format applies to all columns, and only types that read as exactly the same value qualify. `real` doesn't: 0.1 would become 0.10000000149. Parameters are sent without a type, so the server infers it. Results are decoded by column OID (`DataType.from_oid`); a type without a case is text.
 - **One round trip for one-shot SQL.** `Connection.execute`, `one_row`, `maybe_one_row` and `one_column` use an unprepared statement (`PQexecParams`). `prepare` is `PQprepare` + `PQdescribePrepared`. This is why `execute` can refuse a row-returning prepared statement before running it, but a one-shot one only afterwards.
 - **Statements are closed with `PQclosePrepared`** (libpq 17), because `DEALLOCATE` fails inside an aborted transaction.
 - **Never let a commit fail silently.** `COMMIT` of an aborted transaction succeeds with the command tag `ROLLBACK`; zou turns that into `TransactionRolledBackError`. `BEGIN` inside a transaction is only a warning in Postgres; zou raises.
@@ -66,6 +68,9 @@ To add a libpq function: its field and loading in `handle.mojo`, a wrapper in th
 - **Pipelines keep the connection in blocking mode**, against libpq's advice: when sending blocks, libpq reads what has arrived, so there is no deadlock (`test_large_in_both_directions`). Ending a pipeline's segment commits it, so an abandoned one gets a statement that fails first.
 - **A stale cached statement is prepared again**, only outside a transaction and only once. `PostgresError.routine` identifies the error: others share its code, and running those statements again could repeat their effects.
 - **Cursors are closed with `PQclosePortal`** (libpq 17), because `CLOSE` of a cursor that is gone would abort the transaction.
+- **A pooled connection is a plain `Connection`** whose destructor gives it back (`_pool`), because a `with` block can't hand out a reference. The pool's functions take the `ArcPointer`, not `mut self`: that would promise the compiler that no other thread changes the fields, and it then reads them outside the lock.
+- **A `PendingQuery` puts the connection into nonblocking mode** until it is idle again (`_close_pending`). It is only ready after the NULL that follows the result, because the commit can still fail.
+- **Large objects use the server's SQL functions**, not libpq's `lo_*`, which lose the SQLSTATE. A `LargeObject` has no destructor that closes it: closing one that a savepoint's rollback has closed would abort the transaction.
 - **Arrays are a case of their own** in `ValueRef` and `DataType`, so that nested arrays differ from text that looks like one. Only built-in array types are recognized: other OIDs depend on the database.
 - **Parameters and COPY share `_append_value`** (`zou/types/encode.mojo`), so that a value is written the same way in both.
 

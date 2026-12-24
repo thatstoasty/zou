@@ -1,5 +1,6 @@
 """SQL statement wrapper."""
 from zou.bind import BindIndexError
+from zou.column import ColumnSource
 from zou.connection import Connection
 from zou.enums import DataType
 from zou.error import (
@@ -15,11 +16,12 @@ from zou.inner_connection import Parameter
 from zou.libpq.types import Oid
 from zou.params import List, Params
 from zou.raw_statement import RawStatement
-from zou.result import RawResult
+from zou.result import Column, RawResult
 from zou.row import (
     InvalidColumnIndexError,
     InvalidColumnNameError,
     MappedRows,
+    Row,
     Rows,
     RowTransformFn,
     TypedRows,
@@ -144,7 +146,9 @@ struct Statement[conn: MutOrigin](Movable):
 
     def _run_once(mut self) raises PostgresError -> RawResult:
         if self.stmt.name:
-            return self.connection[].db.exec_prepared(self.stmt.name.copy(), self.stmt.parameters)
+            return self.connection[].db.exec_prepared(
+                self.stmt.name.copy(), self.stmt.parameters, binary=self.stmt.binary
+            )
         return self.connection[].db.exec_params(self.stmt.parsed.sql.copy(), self.stmt.parameters)
 
     def _prepare_again_if_stale(mut self, error: PostgresError) raises ZouError -> Bool:
@@ -484,7 +488,9 @@ struct Statement[conn: MutOrigin](Movable):
     def _stream_once(mut self, chunk_size: Int) raises ZouError -> RowStream[origin_of(self, self.connection[])]:
         try:
             if self.stmt.name:
-                self.connection[].db.send_prepared(self.stmt.name.copy(), self.stmt.parameters, chunk_size)
+                self.connection[].db.send_prepared(
+                    self.stmt.name.copy(), self.stmt.parameters, chunk_size, binary=self.stmt.binary
+                )
             else:
                 self.connection[].db.send_params(self.stmt.parsed.sql.copy(), self.stmt.parameters, chunk_size)
         except e:
@@ -787,3 +793,76 @@ struct Statement[conn: MutOrigin](Movable):
         """
         self._check_column_index(idx)
         return self.stmt.columns[Int(idx)].oid
+
+    def column_decltype(mut self, idx: UInt) raises ZouError -> String:
+        """Returns the type of a column as it would be written in SQL, with its modifier, such as `numeric(10,2)`.
+
+        This asks the server.
+
+        Args:
+            idx: The column index (0-based).
+
+        Returns:
+            The type. Unlike in SQLite, an expression has one too.
+
+        Raises:
+            InvalidColumnIndexError: If the column index is out of bounds.
+            PostgresError: If the server can't be asked, e.g. because a stream is open.
+        """
+        self._check_column_index(idx)
+        ref column = self.stmt.columns[Int(idx)]
+        return self.connection[].one_column[String](
+            "SELECT pg_catalog.format_type($1::pg_catalog.oid, $2::pg_catalog.int4)",
+            (column.oid, column.type_modifier),
+        )
+
+    def column_source(mut self, idx: UInt) raises ZouError -> Optional[ColumnSource]:
+        """Returns the schema, table and column a result column is read from.
+
+        This asks the server. The OID and number it knows them by are in `column()`.
+
+        Args:
+            idx: The column index (0-based).
+
+        Returns:
+            Where the column comes from, or None for an expression such as `count(*)`. For a column of a view, that is
+            the view.
+
+        Raises:
+            InvalidColumnIndexError: If the column index is out of bounds.
+            PostgresError: If the server can't be asked, e.g. because a stream is open.
+        """
+        self._check_column_index(idx)
+        ref column = self.stmt.columns[Int(idx)]
+        if column.table_oid == 0:
+            return None
+        return self.connection[].maybe_one_row(
+            """
+            SELECT n.nspname, c.relname, a.attname
+            FROM pg_catalog.pg_attribute a
+            JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            WHERE a.attrelid = $1::pg_catalog.oid AND a.attnum = $2::pg_catalog.int4
+            """,
+            _to_column_source,
+            (column.table_oid, column.table_column),
+        )
+
+    def column(self, idx: UInt) raises InvalidColumnIndexError -> Column:
+        """Returns what the server said about a column when the statement was prepared.
+
+        Args:
+            idx: The column index (0-based).
+
+        Returns:
+            The column.
+
+        Raises:
+            InvalidColumnIndexError: If the column index is out of bounds.
+        """
+        self._check_column_index(idx)
+        return self.stmt.columns[Int(idx)].copy()
+
+
+def _to_column_source(row: Row) raises -> ColumnSource:
+    return ColumnSource(row.get[String](0), row.get[String](1), row.get[String](2))

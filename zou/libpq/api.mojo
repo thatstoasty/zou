@@ -2,7 +2,7 @@
 from std.ffi import _get_global
 from std.memory.alloc import unsafe_alloc
 from zou.libpq.handle import libpq_handle
-from zou.libpq.types import MutExternalPointer
+from zou.libpq.types import LIBPQ_LINK_STATIC, MutExternalPointer
 
 
 def _init_global() -> Optional[MutExternalPointer[NoneType]]:
@@ -27,4 +27,7 @@ def libpq() -> ref[MutUntrackedOrigin] libpq_handle:
     Returns:
         A reference to the global handle.
     """
+    comptime assert (
+        not LIBPQ_LINK_STATIC
+    ), "libpq() loads the library at runtime and must not be used with -D LIBPQ_STATIC; use external_call instead"
     return _get_global["zou_libpq", _init_global, _destroy_global]().value().unsafe_bitcast[libpq_handle]()[]

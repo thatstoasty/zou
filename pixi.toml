@@ -27,8 +27,12 @@ postgres_shell = "python3 scripts/with_postgres.py $SHELL"
 
 # Built rather than `mojo run`, which makes each `mojo build` it starts several times slower.
 test_readme_examples = "sh -c 'mkdir -p build && mojo build scripts/test_readme_examples.mojo -o build/test_readme_examples && ./build/test_readme_examples'"
-# Imports can resolve differently from a precompiled package, which is what users install.
-test_package = "mkdir -p build/package && mojo precompile zou -o build/package/zou.mojoc && python3 scripts/with_postgres.py sh -c 'printf \"%s\\n\" connection types stream copy notices arrays cursor health notifications pipeline | xargs -P 4 -I NAME mojo -I build/package -I test test/test_NAME.mojo'"
+# Imports can resolve differently from a precompiled package, which is what users install. Built rather than
+# `mojo run`, which is several times slower.
+test_package = "mkdir -p build/package && mojo precompile zou -o build/package/zou.mojoc && python3 scripts/with_postgres.py sh -c 'printf \"%s\\n\" connection types stream copy notices arrays cursor health notifications pipeline columns binary_results unprepared large_object pending pool | xargs -P 4 -I NAME sh -c \"mojo build -I build/package -I test test/test_NAME.mojo -o build/package/test_NAME && ./build/package/test_NAME\"'"
+# Links libpq into the tests, instead of loading it when they start. Arguments: test files.
+test_static = "python3 scripts/with_postgres.py sh scripts/test_static.sh"
+benchmarks = "mkdir -p build && mojo build -I . benchmarks/run.mojo -o build/benchmarks && python3 scripts/with_postgres.py ./build/benchmarks"
 cabi_check = "python3 scripts/cabi_check.py"
 all_tests = [{ task = "tests" }, { task = "test_package" }, { task = "test_readme_examples" }, { task = "cabi_check" }]
 

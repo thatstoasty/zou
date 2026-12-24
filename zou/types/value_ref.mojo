@@ -426,6 +426,39 @@ def _parse_value[
             return ValueRef[origin].text(text)
 
 
+def _parse_binary[origin: ImmOrigin, //](bytes: Span[Byte, origin], type: DataType) -> ValueRef[origin]:
+    """Reads a value in the binary format. Only for the types in `_prefers_binary()`.
+
+    Parameters:
+        origin: The origin of the bytes.
+
+    Args:
+        bytes: The value.
+        type: How to read it.
+
+    Returns:
+        The value, which borrows the bytes if it is text or a `bytea`.
+    """
+    match type:
+        case .boolean:
+            return ValueRef[origin].boolean(bytes[0] != 0)
+        case .integer:
+            # Big-endian, of 2, 4 or 8 bytes. Start with the sign.
+            var value = Int64(-1) if bytes[0] >= 128 else Int64(0)
+            for byte in bytes:
+                value = value << 8 | Int64(byte)
+            return ValueRef[origin].integer(value)
+        case .float:
+            var bits = UInt64(0)
+            for byte in bytes:
+                bits = bits << 8 | UInt64(byte)
+            return ValueRef[origin].real(Float64(from_bits=bits))
+        case .blob:
+            return ValueRef[origin].blob(bytes)
+        case _:
+            return ValueRef[origin].text(StringSpan(unsafe_from_utf8=bytes))
+
+
 def _parse_int64(text: StringSpan) -> Int64:
     """Parses an integer printed by the server, which is always well-formed and in range."""
     var bytes = text.as_bytes()

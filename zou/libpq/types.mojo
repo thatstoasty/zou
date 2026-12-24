@@ -1,5 +1,14 @@
 """Opaque types, typedefs and constants matching `libpq-fe.h` and `postgres_ext.h`."""
 from std.ffi import c_char, c_int
+from std.sys.defines import is_defined
+
+
+comptime LIBPQ_LINK_STATIC = is_defined["LIBPQ_STATIC"]()
+"""Whether libpq is linked into the program instead of loaded when it starts.
+
+Set with `mojo build -D LIBPQ_STATIC`, along with the archives; see `scripts/test_static.sh`. Every C call is then an
+`external_call`, and `libpq()` is never used. `mojo run` can't link archives.
+"""
 
 
 comptime MutExternalPointer[type: AnyType] = Pointer[type, MutUntrackedOrigin]
@@ -81,6 +90,15 @@ comptime PGRES_PIPELINE_ABORTED: c_int = 11
 
 comptime PQ_PIPELINE_OFF: c_int = 0
 """Pipeline status: not in pipeline mode."""
+
+comptime PGRES_POLLING_FAILED: c_int = 0
+"""Progress of connecting: it failed."""
+comptime PGRES_POLLING_READING: c_int = 1
+"""Progress of connecting: waiting for the socket to have data."""
+comptime PGRES_POLLING_WRITING: c_int = 2
+"""Progress of connecting: waiting for the socket to take data."""
+comptime PGRES_POLLING_OK: c_int = 3
+"""Progress of connecting: done."""
 
 comptime PQPING_OK: c_int = 0
 """Ping result: the server accepts connections."""
