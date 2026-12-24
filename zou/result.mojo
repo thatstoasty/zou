@@ -1,11 +1,10 @@
 """Owning wrapper around a libpq result."""
-from std.ffi import c_char, c_int, c_size_t
+from std.ffi import c_int
 from zou.enums import DataType
 from zou.libpq.result import (
     PQclear,
     PQcmdTuples,
     PQfname,
-    PQfreemem,
     PQftype,
     PQgetisnull,
     PQgetlength,
@@ -13,12 +12,11 @@ from zou.libpq.result import (
     PQnfields,
     PQntuples,
     PQresultStatus,
-    PQunescapeBytea,
 )
 from zou.libpq.types import MutExternalPointer, Oid, PGresult
 from zou.types.from_sql import FromSQLError
-from zou.types.value_ref import ValueRef, _parse_float
-from zou.util import _c_string
+from zou.types.value_ref import ArrayRef, ValueRef, _parse_value
+from zou.util import _c_string, _decode_bytea
 
 
 @fieldwise_init
@@ -123,36 +121,11 @@ struct RawResult(Movable):
             )
         )
         match self.columns[column].data_type():
-            case .boolean:
-                return ValueRef[origin_of(self)].boolean(text == "t")
-            case .integer:
-                return ValueRef[origin_of(self)].integer(_parse_int64(text))
-            case .float:
-                return ValueRef[origin_of(self)].real(_parse_float(text))
-            case .numeric:
-                return Ref.numeric(text).unsafe_origin_cast[origin_of(self)]()
             case .blob:
                 ref blob = self._blobs[self._blob_starts[column] + row]
                 return ValueRef[origin_of(self)].blob(rebind[Span[Byte, origin_of(self)]](Span(blob)))
+            case .array:
+                var element_type = DataType.of_elements(self.columns[column].oid).value()
+                return Ref.array(ArrayRef(text, element_type)).unsafe_origin_cast[origin_of(self)]()
             case _:
-                return Ref.text(text).unsafe_origin_cast[origin_of(self)]()
-
-
-def _parse_int64(text: StringSpan) -> Int64:
-    """Parses an integer printed by the server, which is always well-formed and in range."""
-    var bytes = text.as_bytes()
-    var negative = bytes[0] == Byte(ord("-"))
-    # Accumulate downwards, because Int64.MIN has no positive counterpart.
-    var value = Int64(0)
-    for i in range(1 if negative else 0, len(bytes)):
-        value = value * 10 - Int64(bytes[i] - Byte(ord("0")))
-    return value if negative else -value
-
-
-def _decode_bytea(text: Pointer[c_char, ImmUntrackedOrigin]) -> List[Byte]:
-    var length = c_size_t(0)
-    guard case .some(ptr) = PQunescapeBytea(text, Pointer(to=length)) else:
-        return List[Byte]()  # Only happens when out of memory.
-    var bytes = List[Byte](Span(unsafe_ptr=ptr, length=Int(length)))
-    PQfreemem(ptr)
-    return bytes^
+                return _parse_value(text, self.columns[column].data_type()).unsafe_origin_cast[origin_of(self)]()

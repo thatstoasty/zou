@@ -3,6 +3,20 @@ from zou.enums import DataType
 from zou.types.from_sql import FromSQLError, InvalidTypeError
 
 
+@fieldwise_init
+struct ArrayRef[origin: ImmOrigin](ImplicitlyCopyable):
+    """An array in the text form Postgres uses, such as `{1,2,NULL}`.
+
+    Parameters:
+        origin: The origin of the borrowed text.
+    """
+
+    var text: StringSpan[Self.origin]
+    """The array."""
+    var element_type: DataType
+    """How zou reads its elements."""
+
+
 union ValueRef[origin: ImmOrigin](ImplicitlyCopyable, Writable):
     """A non-owning dynamic SQL value, borrowed from a query result or from a Mojo value being bound.
 
@@ -24,6 +38,8 @@ union ValueRef[origin: ImmOrigin](ImplicitlyCopyable, Writable):
     """A `text` value, or the text form of a type without a case of its own."""
     case blob(Span[Byte, Self.origin])
     """A `bytea` value."""
+    case array(ArrayRef[Self.origin])
+    """An array. `List` reads its elements."""
 
     def unsafe_origin_cast[target: ImmOrigin](self) -> ValueRef[target]:
         """Re-labels the origin of the borrowed memory.
@@ -66,6 +82,18 @@ union ValueRef[origin: ImmOrigin](ImplicitlyCopyable, Writable):
                 return ValueRef[target].blob(
                     Span(unsafe_ptr=value.unsafe_ptr().unsafe_origin_cast[target](), length=len(value))
                 )
+            case .array(value):
+                return ValueRef[target].array(
+                    ArrayRef(
+                        StringSpan(
+                            unsafe_from_utf8=Span(
+                                unsafe_ptr=value.text.unsafe_ptr().unsafe_origin_cast[target](),
+                                length=value.text.byte_length(),
+                            )
+                        ),
+                        value.element_type,
+                    )
+                )
 
     def data_type(self) -> DataType:
         """Returns which kind of value this is.
@@ -88,6 +116,8 @@ union ValueRef[origin: ImmOrigin](ImplicitlyCopyable, Writable):
                 return DataType.text
             case .blob(_):
                 return DataType.blob
+            case .array(_):
+                return DataType.array
 
     def type_name(self) -> StaticString:
         """Returns the name of the kind of value this is.
@@ -121,6 +151,8 @@ union ValueRef[origin: ImmOrigin](ImplicitlyCopyable, Writable):
                 writer.write(value)
             case .blob(value):
                 writer.write("BYTEA(", len(value), " bytes)")
+            case .array(value):
+                writer.write(value.text)
 
     def as_bool(self) raises FromSQLError -> Bool:
         """Returns the value as a Bool.
@@ -168,8 +200,10 @@ union ValueRef[origin: ImmOrigin](ImplicitlyCopyable, Writable):
                 return value
             case .numeric(value):
                 return value
+            case .array(value):
+                return value.text
             case _:
-                raise FromSQLError.invalid_type(InvalidTypeError(self.data_type(), "TEXT or NUMERIC"))
+                raise FromSQLError.invalid_type(InvalidTypeError(self.data_type(), "TEXT, NUMERIC or ARRAY"))
 
     def as_string_span_or_null(self) raises FromSQLError -> Optional[StringSpan[Self.origin]]:
         """Borrows the value as text, or None if it is NULL.
@@ -185,10 +219,12 @@ union ValueRef[origin: ImmOrigin](ImplicitlyCopyable, Writable):
                 return value
             case .numeric(value):
                 return value
+            case .array(value):
+                return value.text
             case .null():
                 return None
             case _:
-                raise FromSQLError.invalid_type(InvalidTypeError(self.data_type(), "TEXT or NUMERIC or NULL"))
+                raise FromSQLError.invalid_type(InvalidTypeError(self.data_type(), "TEXT, NUMERIC, ARRAY or NULL"))
 
     def as_int64(self) raises FromSQLError -> Int64:
         """Returns the value as an Int64.
@@ -328,8 +364,10 @@ union ValueRef[origin: ImmOrigin](ImplicitlyCopyable, Writable):
                 return value.as_bytes()
             case .numeric(value):
                 return value.as_bytes()
+            case .array(value):
+                return value.text.as_bytes()
             case _:
-                raise FromSQLError.invalid_type(InvalidTypeError(self.data_type(), "BYTEA, TEXT or NUMERIC"))
+                raise FromSQLError.invalid_type(InvalidTypeError(self.data_type(), "BYTEA, TEXT, NUMERIC or ARRAY"))
 
     def as_bytes_or_null(self) raises FromSQLError -> Optional[Span[Byte, Self.origin]]:
         """Borrows a BYTEA value, or the UTF-8 bytes of a TEXT or NUMERIC value, or None if it is NULL.
@@ -347,10 +385,56 @@ union ValueRef[origin: ImmOrigin](ImplicitlyCopyable, Writable):
                 return value.as_bytes()
             case .numeric(value):
                 return value.as_bytes()
+            case .array(value):
+                return value.text.as_bytes()
             case .null():
                 return None
             case _:
-                raise FromSQLError.invalid_type(InvalidTypeError(self.data_type(), "BYTEA, TEXT or NUMERIC or NULL"))
+                raise FromSQLError.invalid_type(
+                    InvalidTypeError(self.data_type(), "BYTEA, TEXT, NUMERIC, ARRAY or NULL")
+                )
+
+
+def _parse_value[
+    origin: ImmOrigin, //
+](text: StringSpan[origin], type: DataType) raises FromSQLError -> ValueRef[origin]:
+    """Reads a value the server has printed.
+
+    Parameters:
+        origin: The origin of the text.
+
+    Args:
+        text: The value.
+        type: How to read it. Not `blob`, which needs decoding, or `array`.
+
+    Returns:
+        The value, which borrows the text if it is one.
+
+    Raises:
+        FromSQLError: If a floating point value can't be parsed.
+    """
+    match type:
+        case .boolean:
+            return ValueRef[origin].boolean(text == "t")
+        case .integer:
+            return ValueRef[origin].integer(_parse_int64(text))
+        case .float:
+            return ValueRef[origin].real(_parse_float(text))
+        case .numeric:
+            return ValueRef[origin].numeric(text)
+        case _:
+            return ValueRef[origin].text(text)
+
+
+def _parse_int64(text: StringSpan) -> Int64:
+    """Parses an integer printed by the server, which is always well-formed and in range."""
+    var bytes = text.as_bytes()
+    var negative = bytes[0] == Byte(ord("-"))
+    # Accumulate downwards, because Int64.MIN has no positive counterpart.
+    var value = Int64(0)
+    for i in range(1 if negative else 0, len(bytes)):
+        value = value * 10 - Int64(bytes[i] - Byte(ord("0")))
+    return value if negative else -value
 
 
 def _parse_float(text: StringSpan) raises FromSQLError -> Float64:

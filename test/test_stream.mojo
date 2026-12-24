@@ -351,10 +351,14 @@ def test_stale_cached_statement() raises:
     db.execute_batch("CREATE TABLE t (x INT); INSERT INTO t VALUES (1)")
     _ = db.prepare_cached("SELECT * FROM t")
     db.execute_batch("ALTER TABLE t ADD COLUMN y INT")
-    with assert_raises(contains="cached plan must not change result type"):
-        var stmt = db.prepare_cached("SELECT * FROM t")
-        _ = stmt.stream()
+    with db.transaction() as tx:
+        with assert_raises(contains="cached plan must not change result type"):
+            var stale = tx.prepare_cached("SELECT * FROM t")
+            _ = stale.stream()
     assert_equal(db.prepared_statement_cache_len(), 0)
+    _ = db.prepare_cached("SELECT * FROM t")
+    db.execute_batch("ALTER TABLE t DROP COLUMN y, ADD COLUMN z TEXT")
+    # Outside of a transaction, it is prepared again.
     var stmt = db.prepare_cached("SELECT * FROM t")
     with stmt.stream() as rows:
         assert_equal(rows.next().value().column_count(), 2)

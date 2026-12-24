@@ -1,4 +1,5 @@
 """`ToSQL` trait: Mojo → Postgres type conversion for binding parameters."""
+from zou.types.array import _ArrayWriter
 from zou.types.value import Value
 from zou.types.value_ref import ValueRef
 
@@ -170,30 +171,73 @@ __extension NoneType(ToSQL):
 
 
 __extension List(ToSQL):
-    def to_sql[ref_origin: ImmOrigin, //](ref[ref_origin] self) -> ToSQLOutput[ref_origin]:
-        """Convert Bytes to a `bytea` parameter.
+    def to_sql[ref_origin: ImmOrigin, //](ref[ref_origin] self) raises ToSQLError -> ToSQLOutput[ref_origin]:
+        """Convert bytes to a `bytea` parameter, and other elements to an array.
+
+        As the list of parameters itself, `[1, 2]` is two of them; `([1, 2],)` is one array.
 
         Returns:
-            A ValueRef containing the Postgres-compatible value.
+            The Postgres-compatible value.
+
+        Raises:
+            ToSQLError: If an element cannot be converted.
         """
-        comptime assert Self.T == Byte, String(
-            t"List can only be used with Byte type for `ToSQL`. {reflect[Self.T].name()} is not Byte."
-        )
-        var bytes = Span(rebind[List[Byte]](self))
-        # TODO: Rebinding origin is probably unsafe here.
-        return ValueRef[ref_origin].blob(rebind[Span[Byte, ref_origin]](bytes))
+        comptime if Self.T == Byte:
+            var bytes = Span(rebind[List[Byte]](self))
+            # TODO: Rebinding origin is probably unsafe here.
+            return ValueRef[ref_origin].blob(rebind[Span[Byte, ref_origin]](bytes))
+        else:
+            var array = _ArrayWriter()
+            for i in range(len(self)):
+                array.add(self[i])
+            return Value.array(array^.finish())
+
+
+__extension Array(ToSQL):
+    def to_sql[ref_origin: ImmOrigin, //](ref[ref_origin] self) raises ToSQLError -> ToSQLOutput[ref_origin]:
+        """Convert bytes to a `bytea` parameter, and other elements to an array.
+
+        The type of a list literal without an annotation, as in `([1, 2],)`.
+
+        Returns:
+            The Postgres-compatible value.
+
+        Raises:
+            ToSQLError: If an element cannot be converted.
+        """
+        comptime if Self.T == Byte:
+            var bytes = List[Byte]()
+            comptime if Self.length > 0:
+                for i in range(Self.length):
+                    bytes.append(rebind[Byte](self[i]))
+            return Value.blob(bytes^)
+        else:
+            var array = _ArrayWriter()
+            comptime if Self.length > 0:
+                for i in range(Self.length):
+                    array.add(self[i])
+            return Value.array(array^.finish())
 
 
 __extension Span(ToSQL):
-    def to_sql[ref_origin: ImmOrigin, //](ref[ref_origin] self) -> ToSQLOutput[ref_origin]:
-        """Convert Bytes to a `bytea` parameter.
+    def to_sql[ref_origin: ImmOrigin, //](ref[ref_origin] self) raises ToSQLError -> ToSQLOutput[ref_origin]:
+        """Convert bytes to a `bytea` parameter, and other elements to an array.
+
+        The elements are copied, but bytes are not.
 
         Returns:
-            A ValueRef containing the Postgres-compatible value.
+            The Postgres-compatible value.
+
+        Raises:
+            ToSQLError: If an element cannot be converted.
         """
-        comptime assert Self.T == Byte, String(
-            t"Span can only be used with Byte type for `ToSQL`. {reflect[Self.T].name()} is not Byte."
-        )
-        # TODO: Rebinding origin is probably unsafe here.
-        var bytes = rebind[Span[Byte, ref_origin]](self)
-        return ValueRef[ref_origin].blob(Span(unsafe_ptr=bytes.unsafe_ptr(), length=len(bytes)))
+        comptime if Self.T == Byte:
+            # TODO: Rebinding origin is probably unsafe here.
+            var bytes = rebind[Span[Byte, ref_origin]](self)
+            return ValueRef[ref_origin].blob(Span(unsafe_ptr=bytes.unsafe_ptr(), length=len(bytes)))
+        else:
+            var array = _ArrayWriter()
+            var elements = rebind[Span[Self.T, ref_origin]](self)
+            for i in range(len(elements)):
+                array.add(elements[i])
+            return Value.array(array^.finish())

@@ -15,12 +15,17 @@
 - **Row Mapping**: Transform rows into your own structs, with a function or by reflection
 - **Streaming**: Read results larger than memory, a chunk of rows at a time
 - **COPY**: Load and export rows in bulk
+- **Pipelines**: Send many statements without waiting for each reply
+- **Server-Side Cursors**: Fetch rows in batches while running other statements
+- **Arrays**: `List` as a parameter, e.g. for `= ANY($1)`, and as a column
+- **LISTEN / NOTIFY**: Exchange messages between connections
+- **Cancellation**: Stop a running statement
 - **Transactions**: Isolation levels, read-only and deferrable transactions
 - **Savepoints**: Nested savepoints for fine-grained rollback control
 - **Notices**: Handle the server's notices and warnings
 - **Structured Errors**: SQLSTATE codes, constraint names, and the offset of a mistake in your SQL
 
-What is planned but not there yet, such as `LISTEN`/`NOTIFY`, is in [FUTURE.md](FUTURE.md).
+What is planned but not there yet, such as date and time types, is in [FUTURE.md](FUTURE.md).
 
 ## Adding the `zou` package to your project
 
@@ -313,6 +318,34 @@ def main() raises:
 
 Use `stream()` instead of `copy_out()` to read typed values.
 
+### Pipelines
+
+Normally every statement waits for the server's reply before the next one is sent. A pipeline doesn't, which makes many small statements much faster, above all over a slow network:
+
+```mojo
+from zou import Connection
+
+def main() raises:
+    var db = Connection.open()
+    db.execute_batch("CREATE TEMPORARY TABLE users (id INTEGER, name TEXT)")
+
+    with db.pipeline() as p:
+        for i in range(1000):
+            _ = p.execute("INSERT INTO users VALUES ($1, $2)", (i, "somebody"))
+        # Wait for the results so far, one per statement
+        var count = p.execute("SELECT count(*) FROM users")
+        var results = p.sync()
+        print(results[count].rows.next().value().get[Int](0))
+```
+
+- **All or nothing.** The statements up to the next `sync()`, or the end of the block, take effect together. If one fails, `sync()` or the end of the block raises its error, and `failed_statement()` returns its position. If something else makes the block raise, they are undone too. In a transaction (`tx.pipeline()`), the transaction decides instead.
+- **Without a `with` block, call `finish()`.** A pipeline that is just dropped undoes what has not been synced.
+- **Statements that repeat are prepared automatically**, up to 100 different ones.
+- **Results take up memory until `sync()`**, so call it every few thousand statements when sending a great many.
+- **The connection is busy** until the pipeline ends, as with a stream. `COPY` can't run in a pipeline.
+
+To load many rows into one table, `copy_in()` is still faster.
+
 ### Transactions
 
 ```mojo
@@ -336,9 +369,34 @@ def main() raises:
         print("Total:", tx.one_column[Float64]("SELECT sum(balance) FROM accounts"))
 ```
 
-`set_transaction_options()` changes the defaults for a connection. `Transaction` and `Savepoint` forward the common `Connection` methods; reach the others through `tx.conn[]`, for example `tx.conn[].prepare(...)`.
+`set_transaction_options()` changes the defaults for a connection. `Transaction` and `Savepoint` forward the common `Connection` methods; reach the others through `tx.conn[]`.
 
 After an error, Postgres refuses every further command in the transaction until it is rolled back. To carry on after an expected failure, run the risky part in a savepoint.
+
+### Server-Side Cursors
+
+A cursor fetches rows in batches. Unlike with `stream()`, you can run other statements in between. It needs a transaction:
+
+```mojo
+from zou import Connection, Row
+
+def id(row: Row) raises -> Int:
+    return row.get[Int](0)
+
+def main() raises:
+    var db = Connection.open()
+    db.execute_batch("CREATE TEMPORARY TABLE done (id INTEGER)")
+    with db.transaction() as tx:
+        with tx.cursor("SELECT generate_series(1, $1::int)", (1000,)) as cursor:
+            while True:
+                var batch = cursor.fetch(100).map(id).collect()
+                if len(batch) == 0:
+                    break
+                _ = tx.execute("INSERT INTO done SELECT unnest($1::int[])", (batch^,))
+        tx.commit()
+```
+
+With `scroll=True` it can also go back: `fetch()` and `move()` take negative counts, and `seek()` goes to a row by number. Every batch is a round trip, so prefer `stream()` if nothing else has to run on the connection.
 
 ### Savepoints
 
@@ -436,6 +494,52 @@ def main() raises:
 
 A handler can't raise and must not use the connection. A closure must own what it captures (`{var x}`), so share state through an `ArcPointer`; capturing a reference is a compile error.
 
+### Listening for Notifications
+
+Connections can send each other messages through the server:
+
+```mojo
+from zou import Connection
+
+def main() raises:
+    var db = Connection.open()
+    db.listen("jobs")
+
+    var other = Connection.open()
+    other.notify("jobs", "42")
+
+    for message in db.notifications(timeout=5.0):  # Seconds; None waits for as long as it takes
+        print(message.channel, message.payload, message.pid)
+```
+
+`notifications()` returns as soon as there is at least one, and an empty list if the time runs out. Without a timeout it doesn't wait. The server holds messages back while a transaction is open, on the sender's side until it commits and on the listener's until it ends. Channel names keep their case here, whereas `NOTIFY Jobs` in SQL sends to `jobs`.
+
+### Cancelling a Statement
+
+For a time limit, let the server do it: `SET statement_timeout = '5s'`. To stop a statement for another reason, use a handle from another thread, or while reading a stream:
+
+```mojo
+from zou import Connection
+
+def main() raises:
+    var db = Connection.open()
+    var handle = db.cancel_handle()
+    try:
+        with db.stream("SELECT generate_series(1, 2000000000)") as rows:
+            print(rows.next().value().get[Int](0))
+            handle.cancel()  # Otherwise, the end of the block would read all the rows.
+    except e:
+        print(e)  # query_canceled
+```
+
+The statement fails with `SqlState.QUERY_CANCELED`, which aborts a transaction like any other error. A request that arrives too late does nothing, or hits the next statement.
+
+### Lost Connections
+
+`db.is_closed()` tells whether the connection is known to be lost, which is noticed when a statement on it fails. `db.reset()` connects again with the same options. The new session starts afresh: temporary tables, settings made with `SET`, and `LISTEN` are gone, and prepared statements too, except that cached ones are prepared again when needed.
+
+`ping("host=...")` returns whether a server accepts connections, without logging in.
+
 ### Cached Statements
 
 `prepare` costs two round trips to the server. `prepare_cached` keeps the prepared statement for the next call with the same SQL, in a least-recently-used cache on the connection:
@@ -451,7 +555,7 @@ def main() raises:
         _ = stmt.execute((i,))
 ```
 
-The cache holds 16 statements by default; change that with `set_prepared_statement_cache_capacity` (0 disables caching) and empty it with `flush_prepared_statement_cache`. Call `stmt^.discard()` to close a cached statement instead of returning it to the cache. If a schema change makes Postgres reject a cached statement ("cached plan must not change result type"), it leaves the cache, so the next `prepare_cached` works.
+The cache holds 16 statements by default; change that with `set_prepared_statement_cache_capacity` (0 disables caching) and empty it with `flush_prepared_statement_cache`. Call `stmt^.discard()` to close a cached statement instead of returning it to the cache. If a schema change makes Postgres reject a cached statement ("cached plan must not change result type"), zou prepares it again. Inside a transaction that is impossible: the error is raised, and the statement leaves the cache.
 
 To run SQL just once, prefer `execute`, `one_row`, `maybe_one_row` and `one_column` on the connection. They take a single round trip.
 
@@ -467,8 +571,11 @@ To run SQL just once, prefer `execute`, `one_row`, `maybe_one_row` and `one_colu
 | `boolean` | `Bool` |
 | `bytea` | `List[Byte]` |
 | `text`, `varchar`, `char` | `String` |
-| Any other type (`uuid`, `date`, `timestamptz`, `jsonb`, arrays, ...) | `String`, as Postgres prints it |
+| Arrays of built-in types | `List[T]` of any type in this table, `List[Optional[T]]` if elements can be NULL, `List[List[T]]` if it has two dimensions, or `String` |
+| Any other type (`uuid`, `date`, `timestamptz`, `jsonb`, ...) | `String`, as Postgres prints it |
 | A nullable column | `Optional[T]` |
+
+Cast arrays of types made in the database, such as enums: `SELECT moods::text[]`. zou can't recognize them.
 
 `Bool` also reads integers, as 0 for false and anything else for true. For other conversions, cast in the SQL: `SELECT id::text`.
 
@@ -481,8 +588,21 @@ To run SQL just once, prefer `execute`, `one_row`, `maybe_one_row` and `one_colu
 | `Bool` | `true` or `false` |
 | `String`, `StringLiteral`, `StringSpan` | Text. Also works for `uuid`, `date`, `jsonb` and other types with a text form |
 | `List[Byte]`, `Span[Byte]` | `bytea` |
+| `List`, `Array` or `Span` of any other type in this table | An array |
 | `None` | NULL |
 | `Optional[T]` | `T` or NULL |
+
+A list that is all the parameters is not an array, but one parameter per element. For an array, put it in a tuple:
+
+```mojo
+from zou import Connection
+
+def main() raises:
+    var db = Connection.open()
+    print(db.one_column[Int]("SELECT $1::int + $2::int", [1, 2]))  # Two parameters
+    print(db.one_column[Bool]("SELECT 2 = ANY($1)", ([1, 2],)))  # One array
+    print(db.one_column[List[Int]]("SELECT array_agg(g) FROM generate_series(1, 3) g"))
+```
 
 Your own types can be parameters too, by implementing `ToSQL` in an extension that returns a `Value`:
 
@@ -528,6 +648,8 @@ Change the imports from `slight` to `zou`, and `Connection.open_in_memory()` to 
 | Reading rows | Steps through them; a row is only valid until the next one | `query()` fetches all at once; rows stay valid. `stream()` reads them bit by bit, like slight, but keeps the connection busy |
 | `Row` in signatures | `Row[conn, stmt]` | `Row` |
 | Errors | `SlightError`, `SqliteResult`, `sqlite_error()` | `ZouError`, `SqlState`, `postgres_error()` |
+| Stopping a statement | `db.interrupt()` | `db.cancel_handle().cancel()` |
+| `List[T]` as a value | Only `List[Byte]` | Also arrays |
 | `close()` | Returns a result code | Returns nothing |
 | Column types | A column can hold values of any type | Every value has the column's type |
 | Booleans | Stored as 0 and 1 | `boolean`, though `Bool` reads integers too |

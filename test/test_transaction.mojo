@@ -234,5 +234,24 @@ def test_forwarding() raises:
             assert_false(sp.maybe_one_row("SELECT x FROM foo WHERE x = $1", get_int, [4]))
 
 
+def test_prepare() raises:
+    var db = open_db()
+    db.execute_batch("CREATE TABLE p (x INT)")
+    with db.transaction() as tx:
+        var insert = tx.prepare("INSERT INTO p VALUES ($1)")
+        for i in range(3):
+            _ = insert.execute([i])
+        with tx.savepoint() as sp:
+            var again = sp.prepare_cached("INSERT INTO p VALUES ($1)")
+            _ = again.execute([10])
+            var count = sp.prepare("SELECT count(*) FROM p")
+            assert_equal(count.one_column[Int](), 4)
+        var total = tx.prepare_cached("SELECT sum(x) FROM p")
+        assert_equal(total.one_column[Int](), 3)
+        tx.commit()
+    assert_equal(db.prepared_statement_cache_len(), 2)
+    assert_equal(db.one_column[Int]("SELECT count(*) FROM pg_prepared_statements"), 2)
+
+
 def main() raises:
     run_suite(TestSuite.discover_tests[__functions_in_module()]())

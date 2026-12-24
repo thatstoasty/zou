@@ -28,9 +28,19 @@ def _append_value(value: ValueRef, mut out: List[Byte]) raises ToSQLError:
             _append_text(v, out)
         case .blob(v):
             out.extend(v)
+        case .array(v):
+            _append_text(v.text, out)
 
 
 def _append_text(text: StringSpan, mut out: List[Byte]) raises ToSQLError:
     if Byte(0) in text.as_bytes():
         raise ToSQLError.nul_byte()
     out.extend(text.as_bytes())
+
+
+def _append_hex(bytes: ImmSpan[Byte, _], mut out: List[Byte]):
+    """Appends the hex digits of some bytes."""
+    comptime DIGITS = "0123456789abcdef".as_bytes()
+    for byte in bytes:
+        out.append(DIGITS[Int(byte >> 4)])
+        out.append(DIGITS[Int(byte & 15)])

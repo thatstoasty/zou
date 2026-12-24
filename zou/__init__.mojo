@@ -3,12 +3,17 @@
 # re-exported from the modules that extend them: that works from source, but not from a precompiled package.
 from std.prelude import SIMD, Array, Bool, Dict, Int, List, NoneType, Optional, Span, String, StringSpan, Tuple, UInt
 from zou.bind import BindIndex
+from zou.cancel import CancelHandle
 from zou.connection import Connection
 from zou.copy import CopyIn, CopyOut, CopyRow
+from zou.cursor import Cursor
 from zou.enums import DataType
 from zou.error import PostgresError, ZouError
 from zou.notice import Notice
+from zou.notification import Notification
 from zou.params import Params
+from zou.ping import ServerStatus, ping
+from zou.pipeline import Pipeline, PipelineResult
 from zou.placeholder import PlaceholderStyle
 from zou.result import Column
 from zou.row import MappedRows, Row, RowIndex, Rows

@@ -13,6 +13,7 @@ from zou.libpq.types import (
     PG_DIAG_SCHEMA_NAME,
     PG_DIAG_SEVERITY,
     PG_DIAG_SEVERITY_NONLOCALIZED,
+    PG_DIAG_SOURCE_FUNCTION,
     PG_DIAG_SQLSTATE,
     PG_DIAG_STATEMENT_POSITION,
     PG_DIAG_TABLE_NAME,
@@ -59,6 +60,9 @@ struct PostgresError(Copyable, Writable):
     """The column the error is about, if any."""
     var constraint: Optional[String]
     """The constraint that was violated, if any."""
+    var routine: Optional[String]
+    """The function in the server's source code that reported the error. It tells apart errors that share a code,
+    whatever language the message is in. Not part of the printed error."""
 
     def __init__(out self, var message: String, code: Optional[SqlState] = None):
         """Creates an error that did not come with an error report from the server.
@@ -78,6 +82,7 @@ struct PostgresError(Copyable, Writable):
         self.table = None
         self.column = None
         self.constraint = None
+        self.routine = None
 
     @staticmethod
     def from_connection(conn: MutPointer[PGconn, _]) -> Self:
@@ -130,6 +135,7 @@ struct PostgresError(Copyable, Writable):
         error.table = field(PG_DIAG_TABLE_NAME)
         error.column = field(PG_DIAG_COLUMN_NAME)
         error.constraint = field(PG_DIAG_CONSTRAINT_NAME)
+        error.routine = field(PG_DIAG_SOURCE_FUNCTION)
         return error^
 
     def write_to(self, mut writer: Some[Writer]):

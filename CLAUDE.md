@@ -39,7 +39,7 @@ Mojo only type-checks the body of a generic function when something instantiates
 zou/libpq/types.mojo        opaque types and constants (checked by cabi_check)
 zou/libpq/handle.mojo       `libpq_handle`: dlopens libpq, holds every function pointer
 zou/libpq/api.mojo          `libpq()`: lazily-initialized process-global handle
-zou/libpq/{connection,exec,result}.mojo   one free function per C API; the only code that calls C
+zou/libpq/{cancel,connection,exec,result}.mojo   one free function per C API; the only code that calls C
         ↓
 zou/placeholder.mojo        `ParsedSql`: rewrites placeholders to $N, maps error offsets back
 zou/notice.mojo             `NoticeHandler`: owns the user's notice handler and its C callback
@@ -47,7 +47,7 @@ zou/result.mojo             `RawResult`: owns a PGresult; decodes values by colu
 zou/inner_connection.mojo   `InnerConnection`: owns the PGconn
 zou/raw_statement.mojo      `RawStatement`: SQL, parameters, and the server-side statement's name
         ↓
-zou/{connection,copy,statement,row,stream,transaction}.mojo   public API
+zou/{cancel,connection,copy,cursor,pipeline,statement,row,stream,transaction}.mojo   public API
 ```
 
 To add a libpq function: its field and loading in `handle.mojo`, a wrapper in the matching `zou/libpq/*.mojo`, then a safe method on `InnerConnection`, then the public method.
@@ -55,7 +55,7 @@ To add a libpq function: its field and loading in `handle.mojo`, a wrapper in th
 ### Design decisions
 
 - **`query()` buffers its result; `stream()` holds one chunk.** `Row` shares ownership of the `RawResult`, a whole result or a chunk, so rows outlive the statement and connection and need no origin parameters.
-- **A busy connection refuses everything else.** While a stream or COPY is open, another command would make libpq silently throw away the unread rows or abort the COPY, and the borrow checker doesn't prevent that. Every method of `InnerConnection` that sends something calls `check_idle()` first. Statements dropped meanwhile are closed afterwards (`_pending_close`). A transaction dropped meanwhile calls `interrupt()`, which makes the stream or COPY raise.
+- **A busy connection refuses everything else.** While a stream, COPY or pipeline is open, another command would make libpq silently throw away the unread rows or abort the COPY, and the borrow checker doesn't prevent that. Every method of `InnerConnection` that sends something calls `check_idle()` first. Statements dropped meanwhile are closed afterwards (`_pending_close`). A transaction dropped meanwhile calls `interrupt()`, which makes the stream, COPY or pipeline raise.
 - **Values travel as text**, except `bytea` parameters, which are binary. Parameters are sent without a type, so the server infers it. Results are decoded by column OID (`DataType.from_oid`); a type without a case is text.
 - **One round trip for one-shot SQL.** `Connection.execute`, `one_row`, `maybe_one_row` and `one_column` use an unprepared statement (`PQexecParams`). `prepare` is `PQprepare` + `PQdescribePrepared`. This is why `execute` can refuse a row-returning prepared statement before running it, but a one-shot one only afterwards.
 - **Statements are closed with `PQclosePrepared`** (libpq 17), because `DEALLOCATE` fails inside an aborted transaction.
@@ -63,6 +63,10 @@ To add a libpq function: its field and loading in `handle.mojo`, a wrapper in th
 - **A top-level savepoint owns a transaction**, as in SQLite. Postgres would reject it.
 - **SQL and text with NUL bytes are refused**: C would silently cut them short.
 - **COPY only runs through `copy_in()` and `copy_out()`.** Everything else refuses it and brings the connection back to idle. The server's COPY state must be ended before `PQgetResult` makes progress: until then it returns the same status forever. `discard_results()` takes care of that.
+- **Pipelines keep the connection in blocking mode**, against libpq's advice: when sending blocks, libpq reads what has arrived, so there is no deadlock (`test_large_in_both_directions`). Ending a pipeline's segment commits it, so an abandoned one gets a statement that fails first.
+- **A stale cached statement is prepared again**, only outside a transaction and only once. `PostgresError.routine` identifies the error: others share its code, and running those statements again could repeat their effects.
+- **Cursors are closed with `PQclosePortal`** (libpq 17), because `CLOSE` of a cursor that is gone would abort the transaction.
+- **Arrays are a case of their own** in `ValueRef` and `DataType`, so that nested arrays differ from text that looks like one. Only built-in array types are recognized: other OIDs depend on the database.
 - **Parameters and COPY share `_append_value`** (`zou/types/encode.mojo`), so that a value is written the same way in both.
 
 - **psycopg placeholders are opt-in per connection**, because `%` is also the modulo operator. The style is part of the statement cache's key. `ParsedSql.error` holds mistakes in them; `Connection` raises it before sending anything.
@@ -71,7 +75,7 @@ To add a libpq function: its field and loading in `handle.mojo`, a wrapper in th
 
 `InnerConnection` and `RawStatement` opt out of implicit destruction (`not Deinitable else "..."`), so the compiler forces an explicit `close()`/`finalize()`. Don't turn these into regular destructors.
 
-A type holding a raw C pointer derived from another Mojo value must carry that value's origin or shared ownership. Mojo destroys a value after its last visible use, not at the end of the scope. This is not transitive: `RowStream[origin_of(tx)]` keeps `tx` alive but not the connection `tx` points to, so name both, as in `origin_of(self, self.conn[])`.
+A type holding a raw C pointer derived from another Mojo value must carry that value's origin or shared ownership. Mojo destroys a value after its last visible use, not at the end of the scope. This is not transitive: `RowStream[origin_of(tx)]` keeps `tx` alive but not the connection `tx` points to, so name both, as in `origin_of(self, self.conn[])`. Assigning to a variable or field frees its old value right after that value's last visible use, even if an untracked pointer into it is used in between.
 
 libpq holds a raw pointer to the notice handler, which is on the heap so that moving the connection doesn't invalidate it. It is destroyed only after `PQfinish`, or after another one is set. Origins can't express that, so `NoticeHandler` refuses closures that capture references, by reflection on their fields.
 

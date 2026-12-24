@@ -1,27 +1,39 @@
 """Owner of the libpq connection. Not meant for library consumers; use `Connection`."""
-from std.ffi import c_char, c_int
+from std.ffi import ErrNo, c_char, c_int, get_errno
 from zou.enums import DataType
 from zou.error import PostgresError
 from zou.libpq.connection import (
     PQconnectdbParams,
+    PQconsumeInput,
     PQdb,
     PQfinish,
+    PQgetCurrentTimeUSec,
+    PQnotifies,
+    PQreset,
     PQserverVersion,
     PQsetNoticeReceiver,
+    PQsocket,
+    PQsocketPoll,
     PQstatus,
     PQtransactionStatus,
 )
 from zou.libpq.exec import (
+    PQclosePortal,
     PQclosePrepared,
     PQdescribePrepared,
+    PQenterPipelineMode,
     PQexec,
     PQexecParams,
     PQexecPrepared,
+    PQexitPipelineMode,
     PQgetCopyData,
     PQgetResult,
+    PQpipelineStatus,
+    PQpipelineSync,
     PQprepare,
     PQputCopyData,
     PQputCopyEnd,
+    PQsendPrepare,
     PQsendQueryParams,
     PQsendQueryPrepared,
     PQsetChunkedRowsMode,
@@ -34,8 +46,11 @@ from zou.libpq.types import (
     PGRES_COPY_IN,
     PGRES_COPY_OUT,
     PGRES_EMPTY_QUERY,
+    PGRES_PIPELINE_ABORTED,
+    PGRES_PIPELINE_SYNC,
     PGRES_TUPLES_CHUNK,
     PGRES_TUPLES_OK,
+    PQ_PIPELINE_OFF,
     PQTRANS_ACTIVE,
     ImmExternalPointer,
     MutExternalPointer,
@@ -44,6 +59,7 @@ from zou.libpq.types import (
     PGresult,
 )
 from zou.notice import NoticeHandler
+from zou.notification import Notification
 from zou.result import RawResult
 from zou.sqlstate import SqlState
 from zou.types.encode import _append_value
@@ -180,6 +196,64 @@ struct InnerConnection(not Deinitable else "InnerConnection must be explicitly d
         # uses it to complain about row and column numbers that are out of range, which zou checks first.
         _ = self._notice_handler^
 
+    def is_closed(self) -> Bool:
+        """Returns whether the connection is known to be lost.
+
+        Returns:
+            True if it can't be used.
+        """
+        return PQstatus(self._ptr) != CONNECTION_OK
+
+    def reset(mut self) raises PostgresError:
+        """Connects to the server again.
+
+        Raises:
+            PostgresError: If that fails.
+        """
+        # Statement names are never used twice, not even in the new session.
+        self._pending_close.clear()
+        self.interruptions += 1
+        PQreset(self._ptr)
+        if self.is_closed():
+            raise PostgresError.from_connection(self._ptr)
+
+    def notifications(mut self, timeout: Optional[Float64]) raises PostgresError -> List[Notification]:
+        """Returns the notifications that have arrived, waiting for one if there are none.
+
+        Args:
+            timeout: How many seconds to wait, or None for as long as it takes.
+
+        Returns:
+            The notifications; none if the time ran out.
+
+        Raises:
+            PostgresError: If the connection is lost or busy.
+        """
+        self.check_idle()
+        var deadline = Int64(-1)  # Never.
+        if timeout:
+            # A century is as good as forever, and doesn't overflow.
+            var seconds = min(max(timeout.value(), 0.0), 3.2e9)
+            deadline = PQgetCurrentTimeUSec() + Int64(seconds * 1e6)
+        var received = List[Notification]()
+        while True:
+            var ok = PQconsumeInput(self._ptr) == 1
+            while case .some(ptr) = PQnotifies(self._ptr):
+                received.append(Notification(ptr))
+                PQfreemem(ptr.unsafe_bitcast[Byte]())
+            if len(received) > 0:
+                return received^
+            if not ok:
+                raise PostgresError.from_connection(self._ptr)
+            var ready = PQsocketPoll(PQsocket(self._ptr), 1, 0, deadline)
+            if ready == 0:
+                return received^
+            if ready < 0:
+                var errno = get_errno()
+                # A signal, which doesn't concern this.
+                if errno != ErrNo.EINTR:
+                    raise PostgresError(String("waiting for the server failed: ", errno))
+
     def set_notice_handler(mut self, var handler: Optional[NoticeHandler]):
         """Replaces the function that receives notices.
 
@@ -205,9 +279,9 @@ struct InnerConnection(not Deinitable else "InnerConnection must be explicitly d
         """Returns whether the results of a command have not all been read yet.
 
         Returns:
-            True while a stream or COPY is open.
+            True while a stream, COPY or pipeline is open.
         """
-        return self.transaction_status() == PQTRANS_ACTIVE
+        return self.transaction_status() == PQTRANS_ACTIVE or self.in_pipeline()
 
     def check_idle(self) raises PostgresError:
         """Must be called before sending anything: libpq would silently throw away the rows still to be read.
@@ -218,8 +292,8 @@ struct InnerConnection(not Deinitable else "InnerConnection must be explicitly d
         if self.is_busy():
             raise PostgresError(
                 (
-                    "the connection is busy: a stream or COPY on it has not ended. Finish it first, or use another"
-                    " connection"
+                    "the connection is busy: a stream, COPY or pipeline on it has not ended. Finish it first, or use"
+                    " another connection"
                 ),
                 SqlState.OBJECT_IN_USE,
             )
@@ -362,6 +436,176 @@ struct InnerConnection(not Deinitable else "InnerConnection must be explicitly d
             return
         _ = self._result(PQclosePrepared(self._ptr, name.as_c_string_span().ptr()))
 
+    def close_cursor(mut self, var name: String) raises PostgresError:
+        """Closes a cursor. It is no error if there is none.
+
+        Args:
+            name: The cursor's name.
+
+        Raises:
+            PostgresError: If the connection is busy, or the server can't be reached.
+        """
+        self.check_idle()
+        _ = self._result(PQclosePortal(self._ptr, name.as_c_string_span().ptr()))
+
+    def in_pipeline(self) -> Bool:
+        """Returns whether the connection is in pipeline mode.
+
+        Returns:
+            True while a pipeline is open.
+        """
+        return PQpipelineStatus(self._ptr) != PQ_PIPELINE_OFF
+
+    def start_pipeline(mut self) raises PostgresError:
+        """Enters pipeline mode, in which only the `pipeline_*` methods can be used.
+
+        Raises:
+            PostgresError: If the connection is busy.
+        """
+        self.check_idle()
+        if PQenterPipelineMode(self._ptr) != 1:
+            raise PostgresError.from_connection(self._ptr)
+
+    # The connection stays in blocking mode. libpq's manual recommends nonblocking mode, because both sides could
+    # wait for each other to read. But when sending blocks, libpq reads what has arrived into its own memory (see
+    # `pqSendSome` in its source code), so that can't happen.
+
+    def pipeline_prepare(mut self, var name: String, var sql: String) raises PostgresError:
+        """Queues the creation of a prepared statement.
+
+        Args:
+            name: The name for the statement.
+            sql: The SQL, with `$N` placeholders.
+
+        Raises:
+            PostgresError: If the connection is lost.
+        """
+        _check_no_nul(sql)
+        if (
+            PQsendPrepare(
+                self._ptr,
+                name.as_c_string_span().ptr(),
+                sql.as_c_string_span().ptr(),
+                0,
+                Optional[ImmExternalPointer[Oid]](None),
+            )
+            != 1
+        ):
+            raise PostgresError.from_connection(self._ptr)
+
+    def pipeline_execute(mut self, var name: String, var sql: String, parameters: List[Parameter]) raises PostgresError:
+        """Queues a statement.
+
+        Args:
+            name: The name of a prepared statement, or an empty string to use the SQL.
+            sql: The SQL, with `$N` placeholders.
+            parameters: The parameters.
+
+        Raises:
+            PostgresError: If the connection is lost.
+        """
+        var arrays = _ParameterArrays(parameters)
+        var sent: c_int
+        if name:
+            sent = PQsendQueryPrepared(
+                self._ptr,
+                name.as_c_string_span().ptr(),
+                c_int(len(parameters)),
+                arrays.values.unsafe_ptr(),
+                arrays.lengths.unsafe_ptr(),
+                arrays.formats.unsafe_ptr(),
+                _TEXT_FORMAT,
+            )
+        else:
+            _check_no_nul(sql)
+            sent = PQsendQueryParams(
+                self._ptr,
+                sql.as_c_string_span().ptr(),
+                c_int(len(parameters)),
+                Optional[ImmExternalPointer[Oid]](None),
+                arrays.values.unsafe_ptr(),
+                arrays.lengths.unsafe_ptr(),
+                arrays.formats.unsafe_ptr(),
+                _TEXT_FORMAT,
+            )
+        if sent != 1:
+            raise PostgresError.from_connection(self._ptr)
+
+    def pipeline_sync(mut self) raises PostgresError:
+        """Ends the segment and sends what has not been sent yet. `pipeline_result()` then reads the results.
+
+        Raises:
+            PostgresError: If the connection is lost.
+        """
+        if PQpipelineSync(self._ptr) != 1:
+            raise PostgresError.from_connection(self._ptr)
+
+    def pipeline_result(mut self) raises PostgresError -> Optional[RawResult]:
+        """Waits for the result of the next statement of a segment that has ended.
+
+        Returns:
+            The result, or None if the statement was skipped because an earlier one failed.
+
+        Raises:
+            PostgresError: If the statement failed, or the connection is lost. Go on reading in the first case.
+        """
+        var maybe = PQgetResult(self._ptr)
+        guard case .some(ptr) = maybe else:
+            raise PostgresError.from_connection(self._ptr)
+        # Each statement's result is followed by a NULL.
+        while case .some(extra) = PQgetResult(self._ptr):
+            PQclear(extra)
+        if PQresultStatus(ptr) == PGRES_PIPELINE_ABORTED:
+            PQclear(ptr)
+            return None
+        return self._result(maybe)
+
+    def end_segment(mut self) raises PostgresError:
+        """Reads up to the end of a segment, discarding the results that have not been read.
+
+        Raises:
+            PostgresError: If the connection is lost.
+        """
+        var nulls = 0
+        while nulls < 2:
+            if case .some(ptr) = PQgetResult(self._ptr):
+                var status = PQresultStatus(ptr)
+                PQclear(ptr)
+                if status == PGRES_PIPELINE_SYNC:
+                    return
+                nulls = 0
+            else:
+                nulls += 1
+        # There is nothing left to read, but the end never came.
+        raise PostgresError.from_connection(self._ptr)
+
+    def end_pipeline(mut self) raises PostgresError:
+        """Leaves pipeline mode. Every segment must have been read to its end.
+
+        Raises:
+            PostgresError: If there are unread results.
+        """
+        if PQexitPipelineMode(self._ptr) != 1:
+            raise PostgresError.from_connection(self._ptr)
+        self._close_pending()
+
+    def abandon_pipeline(mut self, *, undo: Bool = True):
+        """Leaves pipeline mode, ignoring errors.
+
+        Args:
+            undo: Whether to undo the statements of the segment that has not ended. Inside a transaction, that is
+                left to the transaction.
+        """
+        try:
+            if undo:
+                # Ending the segment commits it, unless something in it fails.
+                self.pipeline_execute("", "the pipeline was abandoned by the client", [])
+            self.pipeline_sync()
+            self.end_segment()
+            self.end_pipeline()
+        except:
+            pass  # The connection is gone.
+
     def send_params(mut self, var sql: String, parameters: List[Parameter], chunk_size: Int) raises PostgresError:
         """Sends a single statement without preparing it first. Read its results with `next_result()`.
 
@@ -447,7 +691,12 @@ struct InnerConnection(not Deinitable else "InnerConnection must be explicitly d
             pass
 
     def discard_results(mut self):
-        """Like `end_results()`, but ignores errors. A COPY to the server is aborted, one from it read to its end."""
+        """Like `end_results()`, but ignores errors. A COPY to the server is aborted, one from it read to its end.
+        A pipeline is ended.
+        """
+        if self.in_pipeline():
+            self.abandon_pipeline()
+            return
         while case .some(ptr) = PQgetResult(self._ptr):
             var status = PQresultStatus(ptr)
             PQclear(ptr)
@@ -604,7 +853,8 @@ struct InnerConnection(not Deinitable else "InnerConnection must be explicitly d
             rows = result.value().affected_rows()
 
     def interrupt(mut self):
-        """Makes a busy connection usable for ending its transaction, at the expense of the stream or COPY on it.
+        """Makes a busy connection usable for ending its transaction, at the expense of the stream, COPY or pipeline
+        on it.
 
         It raises an error when it is used further.
         """

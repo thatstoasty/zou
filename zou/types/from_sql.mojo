@@ -2,6 +2,7 @@
 from std.builtin.rebind import downcast
 from std.sys import size_of
 from zou.enums import DataType
+from zou.types.array import _ArrayReader
 from zou.types.value_ref import ValueRef, _numeric_to_integer
 
 
@@ -183,15 +184,31 @@ __extension SIMD(FromSQL):
 
 __extension List(FromSQL):
     def __init__(out self, value: ValueRef) raises FromSQLError:
-        """Initializes the type from a SQL value.
+        """Initializes the type from a SQL value: a `List[Byte]` from a `bytea`, any other list from an array.
 
         Args:
             value: The SQL value to construct the type from.
 
         Raises:
-            FromSQLError.invalid_type: If the value cannot be converted to the type.
+            FromSQLError.invalid_type: If the value cannot be converted to the type, or an element of an array can't.
+                A NULL element needs a `List[Optional[...]]`.
         """
-        comptime assert Self.T == Byte, String(
-            t"List can only be used with Byte type for `FromSQL`. {reflect[Self.T].name()} is not Byte."
-        )
-        self = rebind_var[List[Self.T]](List[Byte](value.as_blob()))
+        comptime if Self.T == Byte:
+            self = rebind_var[List[Self.T]](List[Byte](value.as_blob()))
+        else:
+            # Being destructible is needed for the elements read so far when a later one can't be converted.
+            comptime assert conforms_to(Self.T, FromSQL & Deinitable), String(
+                "List can only be used with types that implement `FromSQL`. ",
+                reflect[Self.T].name(),
+                " does not implement `FromSQL`.",
+            )
+            match value:
+                case .array(array):
+                    comptime Element = downcast[Self.T, FromSQL & Deinitable]
+                    var elements = List[Element]()
+                    var reader = _ArrayReader(array)
+                    while reader.next():
+                        elements.append(Element(reader.value()))
+                    self = rebind_var[List[Self.T]](elements^)
+                case _:
+                    raise FromSQLError.invalid_type(InvalidTypeError(value.data_type(), "ARRAY"))

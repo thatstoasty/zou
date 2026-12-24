@@ -1,9 +1,12 @@
 """Transactions and savepoints."""
 from zou.connection import Connection
 from zou.copy import CopyIn, CopyOut
+from zou.cursor import Cursor
 from zou.error import PostgresError, ZouError
+from zou.pipeline import Pipeline
 from zou.row import MappedRows, RowTransformFn, TypedRows
 from zou.sqlstate import SqlState
+from zou.statement import Statement
 from zou.stream import DEFAULT_CHUNK_SIZE, RowStream
 from zou.util import MoveDestructible, quote_identifier
 
@@ -261,8 +264,91 @@ struct Transaction[conn_origin: MutOrigin](Movable):
         """
         self.conn[].execute_batch(sql)
 
-    # NOTE: `prepare` is not forwarded: the origin of the statement would have to be derived from `conn_origin`,
-    # which the compiler can't express here. Use `tx.conn[].prepare(...)` instead.
+    def prepare(mut self, sql: String) raises ZouError -> Statement[origin_of(self, self.conn[])]:
+        """Prepares a SQL statement for execution. See `Connection.prepare`.
+
+        Args:
+            sql: The SQL statement to prepare.
+
+        Returns:
+            The prepared statement.
+
+        Raises:
+            ZouError: If the server rejects the SQL.
+        """
+        comptime O = origin_of(self, self.conn[])
+        return Statement[O](self.conn.unsafe_origin_cast[O](), self.conn[]._prepare_raw(sql.copy()))
+
+    def prepare_cached(mut self, sql: String) raises ZouError -> Statement[origin_of(self, self.conn[])]:
+        """Prepares a SQL statement, reusing one from the connection's cache if available. See
+        `Connection.prepare_cached`.
+
+        Args:
+            sql: The SQL statement to prepare.
+
+        Returns:
+            The prepared statement.
+
+        Raises:
+            ZouError: If the server rejects the SQL.
+        """
+        comptime O = origin_of(self, self.conn[])
+        var key = String(sql.strip())
+        var stmt = self.conn[]._prepare_cached_raw(key)
+        return Statement[O](self.conn.unsafe_origin_cast[O](), stmt^, key^)
+
+    def cursor[
+        P: AnyType, //
+    ](mut self, var sql: String, params: P = (), *, scroll: Bool = False) raises ZouError -> Cursor[
+        origin_of(self, self.conn[])
+    ]:
+        """Declares a server-side cursor, which returns the rows of a query in batches.
+
+        Other statements can run on the connection between the batches, which `stream()` doesn't allow. The cursor
+        lasts until it is dropped or the transaction ends. See `Cursor`.
+
+        Parameters:
+            P: The type of the parameters to bind. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+
+        Args:
+            sql: The query: a `SELECT` or `VALUES`.
+            params: The parameters to bind to the query. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+            scroll: Whether the cursor can also move backwards. That can make the query slower.
+
+        Returns:
+            The cursor.
+
+        Raises:
+            PostgresError: If the server rejects the query. Some errors only occur when rows are fetched.
+            InvalidParameterCountError: If the number of parameters given doesn't match the query.
+        """
+        var name = self.conn[]._declare_cursor(sql^, params, scroll)
+        return Cursor(self.conn.unsafe_origin_cast[origin_of(self, self.conn[])](), name^)
+
+    def pipeline(mut self) raises ZouError -> Pipeline[origin_of(self, self.conn[])]:
+        """Starts sending statements without waiting for their results. See `Connection.pipeline`.
+
+        A statement that fails aborts the transaction, as always.
+
+        Returns:
+            The pipeline.
+
+        Raises:
+            PostgresError: If the connection is busy.
+        """
+        return Pipeline(self.conn.unsafe_origin_cast[origin_of(self, self.conn[])]())
+
+    def notify(self, var channel: String, var payload: String = "") raises ZouError:
+        """Sends a notification when the transaction commits. See `Connection.notify`.
+
+        Args:
+            channel: The channel's name. Upper and lower case differ.
+            payload: The message, less than 8000 bytes.
+
+        Raises:
+            PostgresError: If the server rejects the name or the message.
+        """
+        self.conn[].notify(channel^, payload^)
 
     def one_row[
         T: Movable & Deinitable,
@@ -698,8 +784,91 @@ struct Savepoint[conn_origin: MutOrigin](Movable):
         """
         self.conn[].execute_batch(sql)
 
-    # NOTE: `prepare` is not forwarded: the origin of the statement would have to be derived from `conn_origin`,
-    # which the compiler can't express here. Use `tx.conn[].prepare(...)` instead.
+    def prepare(mut self, sql: String) raises ZouError -> Statement[origin_of(self, self.conn[])]:
+        """Prepares a SQL statement for execution. See `Connection.prepare`.
+
+        Args:
+            sql: The SQL statement to prepare.
+
+        Returns:
+            The prepared statement.
+
+        Raises:
+            ZouError: If the server rejects the SQL.
+        """
+        comptime O = origin_of(self, self.conn[])
+        return Statement[O](self.conn.unsafe_origin_cast[O](), self.conn[]._prepare_raw(sql.copy()))
+
+    def prepare_cached(mut self, sql: String) raises ZouError -> Statement[origin_of(self, self.conn[])]:
+        """Prepares a SQL statement, reusing one from the connection's cache if available. See
+        `Connection.prepare_cached`.
+
+        Args:
+            sql: The SQL statement to prepare.
+
+        Returns:
+            The prepared statement.
+
+        Raises:
+            ZouError: If the server rejects the SQL.
+        """
+        comptime O = origin_of(self, self.conn[])
+        var key = String(sql.strip())
+        var stmt = self.conn[]._prepare_cached_raw(key)
+        return Statement[O](self.conn.unsafe_origin_cast[O](), stmt^, key^)
+
+    def cursor[
+        P: AnyType, //
+    ](mut self, var sql: String, params: P = (), *, scroll: Bool = False) raises ZouError -> Cursor[
+        origin_of(self, self.conn[])
+    ]:
+        """Declares a server-side cursor, which returns the rows of a query in batches.
+
+        Other statements can run on the connection between the batches, which `stream()` doesn't allow. The cursor
+        lasts until it is dropped or the transaction ends. See `Cursor`.
+
+        Parameters:
+            P: The type of the parameters to bind. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+
+        Args:
+            sql: The query: a `SELECT` or `VALUES`.
+            params: The parameters to bind to the query. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+            scroll: Whether the cursor can also move backwards. That can make the query slower.
+
+        Returns:
+            The cursor.
+
+        Raises:
+            PostgresError: If the server rejects the query. Some errors only occur when rows are fetched.
+            InvalidParameterCountError: If the number of parameters given doesn't match the query.
+        """
+        var name = self.conn[]._declare_cursor(sql^, params, scroll)
+        return Cursor(self.conn.unsafe_origin_cast[origin_of(self, self.conn[])](), name^)
+
+    def pipeline(mut self) raises ZouError -> Pipeline[origin_of(self, self.conn[])]:
+        """Starts sending statements without waiting for their results. See `Connection.pipeline`.
+
+        A statement that fails aborts the transaction, as always.
+
+        Returns:
+            The pipeline.
+
+        Raises:
+            PostgresError: If the connection is busy.
+        """
+        return Pipeline(self.conn.unsafe_origin_cast[origin_of(self, self.conn[])]())
+
+    def notify(self, var channel: String, var payload: String = "") raises ZouError:
+        """Sends a notification when the transaction commits. See `Connection.notify`.
+
+        Args:
+            channel: The channel's name. Upper and lower case differ.
+            payload: The message, less than 8000 bytes.
+
+        Raises:
+            PostgresError: If the server rejects the name or the message.
+        """
+        self.conn[].notify(channel^, payload^)
 
     def one_row[
         T: Movable & Deinitable,

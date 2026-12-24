@@ -252,3 +252,86 @@ def PQgetCopyData(
         The length of the data, -1 once the COPY is done (its result then follows), or -2 on error.
     """
     return libpq()._PQgetCopyData(conn, buffer, is_async)
+
+
+def PQclosePortal(conn: MutPointer[PGconn, _], portal: ImmPointer[c_char, _]) -> Optional[MutExternalPointer[PGresult]]:
+    """Closes a cursor. Unlike `CLOSE`, this works in a failed transaction, and it is no error if there is no such cursor. New in libpq 17.
+
+    Args:
+        conn: The connection.
+        portal: The name of the cursor.
+
+    Returns:
+        The result, or NULL if the command could not be sent.
+    """
+    return libpq()._PQclosePortal(conn, portal)
+
+
+def PQsendPrepare(
+    conn: MutPointer[PGconn, _],
+    stmtName: ImmPointer[c_char, _],
+    query: ImmPointer[c_char, _],
+    nParams: c_int,
+    paramTypes: Optional[ImmExternalPointer[Oid]],
+) -> c_int:
+    """Creates a prepared statement without waiting for the result.
+
+    Args:
+        conn: The connection.
+        stmtName: The name for the statement.
+        query: The SQL.
+        nParams: The number of types in `paramTypes`.
+        paramTypes: The OIDs of the parameter types, or NULL to let the server infer them.
+
+    Returns:
+        1 if the command was sent, 0 if not.
+    """
+    return libpq()._PQsendPrepare(conn, stmtName, query, nParams, paramTypes)
+
+
+def PQenterPipelineMode(conn: MutPointer[PGconn, _]) -> c_int:
+    """Makes it possible to send commands without reading the results of those before them.
+
+    Args:
+        conn: The connection.
+
+    Returns:
+        1 on success, 0 if the connection is not idle.
+    """
+    return libpq()._PQenterPipelineMode(conn)
+
+
+def PQexitPipelineMode(conn: MutPointer[PGconn, _]) -> c_int:
+    """Leaves pipeline mode.
+
+    Args:
+        conn: The connection.
+
+    Returns:
+        1 on success, 0 if there are still results to read.
+    """
+    return libpq()._PQexitPipelineMode(conn)
+
+
+def PQpipelineSync(conn: MutPointer[PGconn, _]) -> c_int:
+    """Ends a pipeline's segment and sends everything that is still in the buffer.
+
+    Args:
+        conn: The connection.
+
+    Returns:
+        1 on success, 0 on error.
+    """
+    return libpq()._PQpipelineSync(conn)
+
+
+def PQpipelineStatus(conn: MutPointer[PGconn, _]) -> c_int:
+    """Returns whether the connection is in pipeline mode.
+
+    Args:
+        conn: The connection.
+
+    Returns:
+        `PQ_PIPELINE_OFF` if not, and another number if it is.
+    """
+    return libpq()._PQpipelineStatus(conn)

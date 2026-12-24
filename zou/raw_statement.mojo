@@ -56,6 +56,21 @@ struct RawStatement(
         if self.name:
             conn.close_prepared(self.name^)
 
+    def prepare_again(mut self, mut conn: InnerConnection) raises PostgresError:
+        """Replaces the prepared statement on the server with a new one, keeping the bound parameters.
+
+        Args:
+            conn: The connection the statement belongs to.
+
+        Raises:
+            PostgresError: If the server rejects the SQL.
+        """
+        var old = self.name.copy()
+        self.name = conn.next_statement_name()
+        conn.close_prepared(old^)
+        var description = conn.prepare(self.name.copy(), self.parsed.sql.copy())
+        self.columns = description.columns.copy()
+
     def forget(deinit self):
         """Drops the statement without telling the server, which closes it when the connection ends."""
         pass

@@ -7,7 +7,7 @@ from zou.inner_connection import CopyFormat
 from zou.params import InvalidParameterCountError
 from zou.placeholder import ParsedSql
 from zou.sqlstate import SqlState
-from zou.types.encode import _append_value
+from zou.types.encode import _append_hex, _append_value
 from zou.types.to_sql import ToSQL
 from zou.types.value_ref import ValueRef
 
@@ -68,12 +68,9 @@ struct CopyRowEncoder(Movable):
         self._value.clear()
         _append_value(value, self._value)
         if type == DataType.blob:
-            comptime HEX = "0123456789abcdef".as_bytes()
             # `\x` starts the hex form of a `bytea`, and COPY needs the backslash escaped.
             self._row.extend("\\\\x".as_bytes())
-            for byte in self._value:
-                self._row.append(HEX[Int(byte >> 4)])
-                self._row.append(HEX[Int(byte & 15)])
+            _append_hex(self._value, self._row)
             return
         for byte in self._value:
             if byte == _TAB:

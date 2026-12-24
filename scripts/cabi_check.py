@@ -2,7 +2,7 @@
 """Check the constants in zou/libpq/types.mojo against the installed libpq headers.
 
 Turns every integer `comptime NAME: c_int = VALUE` in that file into a C `_Static_assert` on the header's value for
-NAME, and compiles the result. The size of `Oid` is checked too, as is `PQclosePrepared`, the newest function zou calls.
+NAME, and compiles the result. The size of `Oid` and the layout of `PGnotify` are checked too, as is `PQclosePrepared`, the newest function zou calls.
 
 Usage:
     pixi run cabi_check
@@ -38,7 +38,10 @@ def main() -> int:
     if not constants:
         print(f"no constants found in {TYPES}", file=sys.stderr)
         return 1
-    source = ["#include <libpq-fe.h>", '_Static_assert(sizeof(Oid) == 4, "sizeof(Oid)");']
+    source = ["#include <stddef.h>", "#include <libpq-fe.h>", '_Static_assert(sizeof(Oid) == 4, "sizeof(Oid)");']
+    # The layout Mojo gives the struct `PGnotify` in that file.
+    for field, offset in ("relname", 0), ("be_pid", 8), ("extra", 16):
+        source.append(f'_Static_assert(offsetof(PGnotify, {field}) == {offset}, "offsetof(PGnotify, {field})");')
     source += [f'_Static_assert({name} == {value}, "{name} is not {value}");' for name, value in constants]
     source.append("void *newest_function(void) { return (void *)PQclosePrepared; }")
 

@@ -1,5 +1,5 @@
 """Opaque types, typedefs and constants matching `libpq-fe.h` and `postgres_ext.h`."""
-from std.ffi import c_int
+from std.ffi import c_char, c_int
 
 
 comptime MutExternalPointer[type: AnyType] = Pointer[type, MutUntrackedOrigin]
@@ -31,6 +31,23 @@ struct PGresult(Movable):
     pass
 
 
+struct PGcancelConn(Movable):
+    """A connection that carries a request to cancel. Opaque: only used behind pointers."""
+
+    pass
+
+
+struct PGnotify(Movable):
+    """A notification. libpq allocates it. `scripts/cabi_check.py` checks the layout."""
+
+    var relname: ImmExternalPointer[c_char]
+    """The channel's name."""
+    var be_pid: c_int
+    """The process ID of the server process that sent it."""
+    var extra: ImmExternalPointer[c_char]
+    """The payload; empty if there is none."""
+
+
 comptime CONNECTION_OK: c_int = 0
 """Connection status: ready."""
 comptime CONNECTION_BAD: c_int = 1
@@ -56,6 +73,23 @@ comptime PGRES_COPY_BOTH: c_int = 8
 """Result status: a COPY in both directions started (replication only)."""
 comptime PGRES_TUPLES_CHUNK: c_int = 12
 """Result status: some of a command's rows, with more results to follow."""
+
+comptime PGRES_PIPELINE_SYNC: c_int = 10
+"""Result status: a pipeline's synchronization point was reached."""
+comptime PGRES_PIPELINE_ABORTED: c_int = 11
+"""Result status: the command was skipped because an earlier one in the pipeline failed."""
+
+comptime PQ_PIPELINE_OFF: c_int = 0
+"""Pipeline status: not in pipeline mode."""
+
+comptime PQPING_OK: c_int = 0
+"""Ping result: the server accepts connections."""
+comptime PQPING_REJECT: c_int = 1
+"""Ping result: the server is running but rejects connections."""
+comptime PQPING_NO_RESPONSE: c_int = 2
+"""Ping result: the server can't be reached."""
+comptime PQPING_NO_ATTEMPT: c_int = 3
+"""Ping result: nothing was sent, e.g. because the connection string is invalid."""
 
 comptime PQTRANS_IDLE: c_int = 0
 """Transaction status: idle, outside a transaction block."""
@@ -84,6 +118,8 @@ comptime PG_DIAG_CONTEXT: c_int = 87  # 'W'
 """Error field: what the server was doing, e.g. a PL/pgSQL call stack or a line of COPY data."""
 comptime PG_DIAG_STATEMENT_POSITION: c_int = 80  # 'P'
 """Error field: where in the statement the error is, as a 1-based character position."""
+comptime PG_DIAG_SOURCE_FUNCTION: c_int = 82  # 'R'
+"""Error field: the function in the server's source code that reported the error. Never translated."""
 comptime PG_DIAG_SCHEMA_NAME: c_int = 115  # 's'
 """Error field: the schema the error is about."""
 comptime PG_DIAG_TABLE_NAME: c_int = 116  # 't'

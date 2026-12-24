@@ -9,7 +9,8 @@ enum rendered as a string — where there is no existing buffer to point at.
 See `zou.types.to_sql.ToSQLOutput`, which is the enum a `ToSQL`
 implementation returns to choose between borrowing and owning.
 """
-from zou.types.value_ref import ValueRef
+from zou.enums import DataType
+from zou.types.value_ref import ArrayRef, ValueRef
 
 
 union Value(Copyable, Defaultable, Writable):
@@ -37,6 +38,8 @@ union Value(Copyable, Defaultable, Writable):
     """An owned text value. Works for any Postgres type, written the way the server expects it."""
     case blob(List[Byte])
     """An owned `bytea` value."""
+    case array(String)
+    """An owned array in the text form Postgres reads, such as `{1,2,NULL}`."""
 
     def __init__(out self):
         """Creates a SQL NULL value.
@@ -66,6 +69,8 @@ union Value(Copyable, Defaultable, Writable):
                 return ValueRef.text(StringSpan(value)).unsafe_origin_cast[origin_of(self)]()
             case .blob(value):
                 return ValueRef.blob(Span(value)).unsafe_origin_cast[origin_of(self)]()
+            case .array(value):
+                return ValueRef.array(ArrayRef(StringSpan(value), DataType.text)).unsafe_origin_cast[origin_of(self)]()
 
     def write_to(self, mut writer: Some[Writer]):
         """Write the string representation of the SQL value to the given writer.
@@ -91,3 +96,5 @@ union Value(Copyable, Defaultable, Writable):
                 writer.write(value)
             case .blob(value):
                 writer.write("BYTEA(", len(value), " bytes)")
+            case .array(value):
+                writer.write(value)

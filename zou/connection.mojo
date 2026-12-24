@@ -1,11 +1,14 @@
 """Connection to a Postgres server."""
 from zou.cache import StatementCache
+from zou.cancel import CancelHandle
 from zou.copy import CopyIn, CopyOut
 from zou.error import NoStatementError, PostgresError, PrepareError, SQLInputError, ZouError, _statement_error
-from zou.inner_connection import CopyFormat, InnerConnection
+from zou.inner_connection import CopyFormat, InnerConnection, Parameter
 from zou.libpq.types import PQTRANS_ACTIVE, PQTRANS_IDLE, PQTRANS_INERROR, PQTRANS_INTRANS, PGconn
 from zou.notice import Notice, NoticeHandler, NoticeHandlerFn
+from zou.notification import Notification
 from zou.params import Params
+from zou.pipeline import Pipeline
 from zou.placeholder import ParsedSql, PlaceholderStyle
 from zou.raw_statement import RawStatement
 from zou.row import MappedRows, RowTransformFn, TypedRows
@@ -14,7 +17,8 @@ from zou.statement import Statement
 from zou.stream import DEFAULT_CHUNK_SIZE, RowStream
 from zou.transaction import IsolationLevel, Savepoint, Transaction, TransactionOptions, TransactionState
 from zou.types.from_sql import FromSQL
-from zou.util import MoveDestructible
+from zou.types.value_ref import ValueRef
+from zou.util import MoveDestructible, quote_identifier
 
 
 def _ignore_notice(notice: Notice):
@@ -111,6 +115,118 @@ struct Connection(Movable):
             The pointer. It must not be passed to `PQfinish` or `PQreset`.
         """
         return self.db._ptr.unsafe_origin_cast[origin_of(self)]()
+
+    def is_closed(self) -> Bool:
+        """Returns whether the connection to the server is known to be lost. `reset()` opens it again.
+
+        This doesn't ask the server: a lost connection is only noticed when something on it fails. Run `SELECT 1`
+        to find out for certain.
+
+        Returns:
+            True if the connection can't be used.
+        """
+        return self.db.is_closed()
+
+    def reset(mut self) raises PostgresError:
+        """Closes the connection to the server and opens a new one with the same options.
+
+        The new session starts afresh. An open transaction is rolled back, and temporary tables, settings made
+        with `SET` and `LISTEN` are gone. A stream or COPY that is still open raises an error when it is used
+        further. Statements from `prepare_cached()` are prepared again when needed; others can't be used any more.
+        What was set on this object, such as the notice handler, stays.
+
+        Raises:
+            PostgresError: If connecting fails. Calling `reset()` again tries again.
+        """
+        self.cache.clear()
+        self._changes = 0
+        self.db.reset()
+
+    def cancel_handle(self) raises PostgresError -> CancelHandle:
+        """Returns a handle that can stop what this connection is running, from another thread or a notice handler.
+
+        For a simple time limit, `SET statement_timeout = '5s'` does the same without a thread.
+
+        Returns:
+            The handle. It doesn't borrow the connection. After `reset()`, a new one is needed.
+
+        Raises:
+            PostgresError: If the connection is closed.
+        """
+        return CancelHandle(self.db._ptr)
+
+    def listen(mut self, channel: String) raises PostgresError:
+        """Starts receiving the notifications sent to a channel. Read them with `notifications()`.
+
+        Inside a transaction, this takes effect when it commits.
+
+        Args:
+            channel: The channel's name, at most 63 bytes. Upper and lower case differ, but not in SQL without
+                quotes: `NOTIFY Jobs` sends to `jobs`.
+
+        Raises:
+            PostgresError: If the statement fails.
+        """
+        # The server would cut the name short, and nothing could ever be sent to the full one.
+        if channel.byte_length() > 63:
+            raise PostgresError("the channel name is longer than 63 bytes", SqlState.INVALID_PARAMETER_VALUE)
+        _ = self.db.exec(String("LISTEN ", quote_identifier(channel)))
+
+    def unlisten(mut self, channel: Optional[String] = None) raises PostgresError:
+        """Stops receiving the notifications sent to a channel.
+
+        Args:
+            channel: The channel's name, or None for all channels.
+
+        Raises:
+            PostgresError: If the statement fails.
+        """
+        _ = self.db.exec(String("UNLISTEN ", quote_identifier(channel.value()) if channel else "*"))
+
+    def notify(mut self, var channel: String, var payload: String = "") raises ZouError:
+        """Sends a notification to every connection that listens to a channel, this one included.
+
+        Inside a transaction, it is sent when that commits, and the server drops duplicates.
+
+        Args:
+            channel: The channel's name. Upper and lower case differ.
+            payload: The message, less than 8000 bytes.
+
+        Raises:
+            PostgresError: If the server rejects the name or the message.
+        """
+        var parameters = List[Parameter]()
+        parameters.append(Parameter(ValueRef.text(StringSpan(channel))))
+        parameters.append(Parameter(ValueRef.text(StringSpan(payload))))
+        _ = self.db.exec_params("SELECT pg_catalog.pg_notify($1::text, $2::text)", parameters)
+
+    def notifications(mut self, timeout: Optional[Float64] = 0.0) raises PostgresError -> List[Notification]:
+        """Returns the notifications that have arrived, waiting for one if there are none.
+
+        ```mojo
+        from zou import Connection
+
+        def main() raises:
+            var db = Connection.open()
+            db.listen("jobs")
+            db.notify("jobs", "42")
+            for message in db.notifications(timeout=5.0):
+                print(message.channel, message.payload)
+        ```
+
+        The server holds notifications back while a transaction is open on this connection.
+
+        Args:
+            timeout: How many seconds to wait for the first one, or None for as long as it takes. By default,
+                this doesn't wait.
+
+        Returns:
+            The notifications, oldest first; none if the time ran out.
+
+        Raises:
+            PostgresError: If the connection is lost, or busy with a stream or COPY.
+        """
+        return self.db.notifications(timeout)
 
     def is_autocommit(self) -> Bool:
         """Returns whether the connection is outside of a transaction, so that each statement commits by itself.
@@ -255,10 +371,10 @@ struct Connection(Movable):
                 _ = stmt.execute((i,))
         ```
 
-        Changing the type or number of columns a cached statement returns, e.g. with `ALTER TABLE`, makes its
-        next execution fail with "cached plan must not change result type". The statement is then dropped
-        from the cache, so trying again works. Call `flush_prepared_statement_cache()` after such a change
-        to avoid the error.
+        If the type or number of columns a cached statement returns has changed, e.g. because of `ALTER TABLE`, it
+        is prepared again when it is run. That is impossible inside a transaction, where it fails with "cached plan
+        must not change result type" instead. The statement is then dropped from the cache, so trying again after
+        rolling back works.
 
         Args:
             sql: The SQL statement to prepare.
@@ -272,11 +388,24 @@ struct Connection(Movable):
             MultipleStatementError: If multiple statements are found in the SQL string.
         """
         var key = String(sql.strip())
-        var index = self.cache.find(key, self._placeholder_style)
-        if index:
-            return Statement[origin_of(self)](Pointer(to=self), self.cache.take(index.value()), key^)
-        var stmt = self._prepare_raw(key.copy())
+        var stmt = self._prepare_cached_raw(key)
         return Statement[origin_of(self)](Pointer(to=self), stmt^, key^)
+
+    def _prepare_cached_raw(mut self, key: String) raises ZouError -> RawStatement:
+        """Takes a statement from the cache, or prepares it.
+
+        Args:
+            key: The trimmed SQL.
+
+        Returns:
+            The prepared statement.
+
+        Raises:
+            ZouError: See `prepare_cached()`.
+        """
+        if case .some(index) = self.cache.find(key, self._placeholder_style):
+            return self.cache.take(index)
+        return self._prepare_raw(key.copy())
 
     def register_notice_handler[F: NoticeHandlerFn, //](mut self, var handler: F):
         """Registers a function to call with the notices and warnings the server sends.
@@ -677,6 +806,50 @@ struct Connection(Movable):
         """
         var started = self._start_copy(sql^, to_server=False)
         return CopyOut(Pointer(to=self), started[0].copy(), started[1])
+
+    def _declare_cursor[P: AnyType](mut self, var sql: String, params: P, scroll: Bool) raises ZouError -> String:
+        """Declares a cursor. See `Transaction.cursor()`.
+
+        Parameters:
+            P: The type of the parameters to bind.
+
+        Args:
+            sql: The query.
+            params: The parameters to bind.
+            scroll: Whether it can move backwards.
+
+        Returns:
+            The cursor's name.
+
+        Raises:
+            ZouError: If the server rejects the query.
+        """
+        var stmt = self._unprepared(sql^)
+        stmt._bind(params)
+        # The counter that names statements makes this unique too.
+        var name = self.db.next_statement_name()
+        var prefix = String("DECLARE ", quote_identifier(name), " SCROLL" if scroll else " NO SCROLL", " CURSOR FOR ")
+        try:
+            _ = self.db.exec_params(prefix + stmt.stmt.parsed.sql, stmt.stmt.parameters)
+        except e:
+            if e.position:
+                e.position = max(e.position.value() - prefix.byte_length(), 1)
+            raise _statement_error(e^, stmt.stmt.parsed)
+        return name^
+
+    def pipeline(mut self) raises ZouError -> Pipeline[origin_of(self)]:
+        """Starts sending statements without waiting for the result of each. This saves a lot of time when the
+        server is far away.
+
+        Use it in a `with` block. The connection is busy until the block ends. See `Pipeline`.
+
+        Returns:
+            The pipeline.
+
+        Raises:
+            PostgresError: If the connection is busy.
+        """
+        return Pipeline(Pointer(to=self))
 
     def table_exists(mut self, table: String, schema: Optional[String] = None) raises ZouError -> Bool:
         """Check if a table, partitioned table or foreign table exists.

@@ -1,7 +1,7 @@
 """Connection control and status functions."""
 from std.ffi import c_char, c_int
 from zou.libpq.api import libpq
-from zou.libpq.types import ImmExternalPointer, MutExternalPointer, PGconn
+from zou.libpq.types import ImmExternalPointer, MutExternalPointer, PGconn, PGnotify
 
 
 def PQconnectdbParams(
@@ -128,3 +128,90 @@ def PQsetNoticeReceiver(
         The address of the previous function.
     """
     return libpq()._PQsetNoticeReceiver(conn, proc, arg)
+
+
+def PQreset(conn: MutPointer[PGconn, _]):
+    """Closes the connection to the server and opens a new one with the same options, blocking until done.
+
+    Args:
+        conn: The connection.
+    """
+    _ = libpq()._PQreset(conn)
+
+
+def PQpingParams(
+    keywords: ImmPointer[Optional[ImmPointer[c_char, ImmUntrackedOrigin]], _],
+    values: ImmPointer[Optional[ImmPointer[c_char, ImmUntrackedOrigin]], _],
+    expand_dbname: c_int,
+) -> c_int:
+    """Asks whether a server accepts connections, without logging in.
+
+    Args:
+        keywords: NULL-terminated array of option names.
+        values: NULL-terminated array of option values.
+        expand_dbname: Nonzero to expand a `dbname` value that is a connection string.
+
+    Returns:
+        A `PQPING_*` code.
+    """
+    return libpq()._PQpingParams(keywords, values, expand_dbname)
+
+
+def PQsocket(conn: MutPointer[PGconn, _]) -> c_int:
+    """Returns the file descriptor of the connection's socket.
+
+    Args:
+        conn: The connection.
+
+    Returns:
+        The descriptor, or -1 if there is none.
+    """
+    return libpq()._PQsocket(conn)
+
+
+def PQconsumeInput(conn: MutPointer[PGconn, _]) -> c_int:
+    """Reads what the server has sent, without waiting for more.
+
+    Args:
+        conn: The connection.
+
+    Returns:
+        1 on success, even if there was nothing to read, 0 on error.
+    """
+    return libpq()._PQconsumeInput(conn)
+
+
+def PQnotifies(conn: MutPointer[PGconn, _]) -> Optional[MutExternalPointer[PGnotify]]:
+    """Removes the oldest notification from those received.
+
+    Args:
+        conn: The connection.
+
+    Returns:
+        The notification, which must be freed with `PQfreemem`, or NULL if there are none.
+    """
+    return libpq()._PQnotifies(conn)
+
+
+def PQsocketPoll(sock: c_int, forRead: c_int, forWrite: c_int, end_time: Int64) -> c_int:
+    """Waits until a socket is ready. New in libpq 17.
+
+    Args:
+        sock: The socket.
+        forRead: Nonzero to wait until it can be read.
+        forWrite: Nonzero to wait until it can be written.
+        end_time: When to give up, on the clock of `PQgetCurrentTimeUSec`; -1 for never, 0 to not wait at all.
+
+    Returns:
+        Greater than 0 if it is ready, 0 after a timeout, -1 on error, with the reason in `errno`.
+    """
+    return libpq()._PQsocketPoll(sock, forRead, forWrite, end_time)
+
+
+def PQgetCurrentTimeUSec() -> Int64:
+    """Returns the time on the clock `PQsocketPoll` uses. New in libpq 17.
+
+    Returns:
+        Microseconds since the Unix epoch.
+    """
+    return libpq()._PQgetCurrentTimeUSec()

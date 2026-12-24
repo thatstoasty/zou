@@ -2,7 +2,7 @@
 from std import os
 from std.ffi import RTLD, CompilationTarget, OwnedDLHandle, _DLCallable, c_char, c_int
 from std.sys.defines import get_defined_string, is_defined
-from zou.libpq.types import ImmExternalPointer, MutExternalPointer, Oid, PGconn, PGresult
+from zou.libpq.types import ImmExternalPointer, MutExternalPointer, Oid, PGcancelConn, PGconn, PGnotify, PGresult
 
 
 def _find_libpq() raises -> String:
@@ -146,6 +146,44 @@ struct libpq_handle(Movable):
     """Cached `PQunescapeBytea`."""
     var _PQfreemem: _DLCallable[NoneType, ImmUntrackedOrigin]
     """Cached `PQfreemem`."""
+    var _PQreset: _DLCallable[NoneType, ImmUntrackedOrigin]
+    """Cached `PQreset`."""
+    var _PQpingParams: _DLCallable[c_int, ImmUntrackedOrigin]
+    """Cached `PQpingParams`."""
+    var _PQsocket: _DLCallable[c_int, ImmUntrackedOrigin]
+    """Cached `PQsocket`."""
+    var _PQconsumeInput: _DLCallable[c_int, ImmUntrackedOrigin]
+    """Cached `PQconsumeInput`."""
+    var _PQnotifies: _DLCallable[Optional[MutExternalPointer[PGnotify]], ImmUntrackedOrigin]
+    """Cached `PQnotifies`."""
+    var _PQsocketPoll: _DLCallable[c_int, ImmUntrackedOrigin]
+    """Cached `PQsocketPoll`."""
+    var _PQgetCurrentTimeUSec: _DLCallable[Int64, ImmUntrackedOrigin]
+    """Cached `PQgetCurrentTimeUSec`."""
+    var _PQcancelCreate: _DLCallable[Optional[MutExternalPointer[PGcancelConn]], ImmUntrackedOrigin]
+    """Cached `PQcancelCreate`."""
+    var _PQcancelBlocking: _DLCallable[c_int, ImmUntrackedOrigin]
+    """Cached `PQcancelBlocking`."""
+    var _PQcancelStatus: _DLCallable[c_int, ImmUntrackedOrigin]
+    """Cached `PQcancelStatus`."""
+    var _PQcancelErrorMessage: _DLCallable[ImmExternalPointer[c_char], ImmUntrackedOrigin]
+    """Cached `PQcancelErrorMessage`."""
+    var _PQcancelReset: _DLCallable[NoneType, ImmUntrackedOrigin]
+    """Cached `PQcancelReset`."""
+    var _PQcancelFinish: _DLCallable[NoneType, ImmUntrackedOrigin]
+    """Cached `PQcancelFinish`."""
+    var _PQclosePortal: _DLCallable[Optional[MutExternalPointer[PGresult]], ImmUntrackedOrigin]
+    """Cached `PQclosePortal`."""
+    var _PQsendPrepare: _DLCallable[c_int, ImmUntrackedOrigin]
+    """Cached `PQsendPrepare`."""
+    var _PQenterPipelineMode: _DLCallable[c_int, ImmUntrackedOrigin]
+    """Cached `PQenterPipelineMode`."""
+    var _PQexitPipelineMode: _DLCallable[c_int, ImmUntrackedOrigin]
+    """Cached `PQexitPipelineMode`."""
+    var _PQpipelineSync: _DLCallable[c_int, ImmUntrackedOrigin]
+    """Cached `PQpipelineSync`."""
+    var _PQpipelineStatus: _DLCallable[c_int, ImmUntrackedOrigin]
+    """Cached `PQpipelineStatus`."""
 
     def __init__(out self):
         """Loads libpq and resolves every function, aborting if that fails."""
@@ -195,5 +233,24 @@ struct libpq_handle(Movable):
             self._PQcmdTuples = _resolve[ImmExternalPointer[c_char]](self.lib, "PQcmdTuples")
             self._PQunescapeBytea = _resolve[Optional[MutExternalPointer[Byte]]](self.lib, "PQunescapeBytea")
             self._PQfreemem = _resolve[NoneType](self.lib, "PQfreemem")
+            self._PQreset = _resolve[NoneType](self.lib, "PQreset")
+            self._PQpingParams = _resolve[c_int](self.lib, "PQpingParams")
+            self._PQsocket = _resolve[c_int](self.lib, "PQsocket")
+            self._PQconsumeInput = _resolve[c_int](self.lib, "PQconsumeInput")
+            self._PQnotifies = _resolve[Optional[MutExternalPointer[PGnotify]]](self.lib, "PQnotifies")
+            self._PQsocketPoll = _resolve[c_int](self.lib, "PQsocketPoll")
+            self._PQgetCurrentTimeUSec = _resolve[Int64](self.lib, "PQgetCurrentTimeUSec")
+            self._PQcancelCreate = _resolve[Optional[MutExternalPointer[PGcancelConn]]](self.lib, "PQcancelCreate")
+            self._PQcancelBlocking = _resolve[c_int](self.lib, "PQcancelBlocking")
+            self._PQcancelStatus = _resolve[c_int](self.lib, "PQcancelStatus")
+            self._PQcancelErrorMessage = _resolve[ImmExternalPointer[c_char]](self.lib, "PQcancelErrorMessage")
+            self._PQcancelReset = _resolve[NoneType](self.lib, "PQcancelReset")
+            self._PQcancelFinish = _resolve[NoneType](self.lib, "PQcancelFinish")
+            self._PQclosePortal = _resolve[Optional[MutExternalPointer[PGresult]]](self.lib, "PQclosePortal")
+            self._PQsendPrepare = _resolve[c_int](self.lib, "PQsendPrepare")
+            self._PQenterPipelineMode = _resolve[c_int](self.lib, "PQenterPipelineMode")
+            self._PQexitPipelineMode = _resolve[c_int](self.lib, "PQexitPipelineMode")
+            self._PQpipelineSync = _resolve[c_int](self.lib, "PQpipelineSync")
+            self._PQpipelineStatus = _resolve[c_int](self.lib, "PQpipelineStatus")
         except e:
             os.abort(String(t"Failed to load libpq (17 or newer is required): {e}"))

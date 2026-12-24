@@ -15,17 +15,9 @@ Features left out of the first version, written so that Claude (or anyone) can t
 | ID | Feature | Size | Priority | Depends on |
 |---|---|---|---|---|
 | [types-datetime-uuid-json](#types-datetime-uuid-json) | Date, time, uuid and json types | M | High | |
-| [cancel](#cancel) | Cancel a running query | M | Medium | |
-| [arrays](#arrays) | Array parameters and columns | M | Medium | |
-| [statement-reprepare](#statement-reprepare) | Re-prepare after a schema change | S | Medium | |
-| [connection-health](#connection-health) | Status, reset and ping | S | Medium | |
-| [listen-notify](#listen-notify) | `LISTEN` / `NOTIFY` | M | Medium | |
-| [pipeline](#pipeline) | Pipeline mode | L | Medium | |
-| [server-cursors](#server-cursors) | Server-side cursors | M | Medium | |
-| [transaction-prepare](#transaction-prepare) | `prepare` on `Transaction` and `Savepoint` | S | Medium | |
 | [column-metadata](#column-metadata) | Column source and declared type | S | Low | |
 | [pooler-mode](#pooler-mode) | Work behind PgBouncer | S | Low | |
-| [pool](#pool) | Connection pool | L | Low | connection-health |
+| [pool](#pool) | Connection pool | L | Low | |
 | [async](#async) | Nonblocking API | L | Low | |
 | [binary-results](#binary-results) | Binary result format | M | Low | benchmarks |
 | [static-linking](#static-linking) | Link libpq statically | M | Low | |
@@ -47,82 +39,6 @@ Features left out of the first version, written so that Claude (or anyone) can t
   - `json` keeps the text exactly; `jsonb` normalizes it.
   - Reading these as `String` works today and must keep working.
 - **Tests**: round trips, the edge cases above, and a session with a different time zone.
-
-## cancel
-
-- **Goal**: stop a running query from another thread or a timeout. slight calls this `get_interrupt_handle()`.
-- **API**: `var handle = db.cancel_handle(); handle.cancel()`.
-- **libpq**: the encrypted API of libpq 17: `PQcancelCreate`, `PQcancelBlocking`, `PQcancelStatus`, `PQcancelErrorMessage`, `PQcancelFinish`. Avoid the older `PQcancel`, which doesn't use encryption.
-- **Touches**: new `zou/cancel.mojo`, handle, `zou/connection.mojo`.
-- **Pitfalls**: the handle must stay usable while the connection is mutably borrowed by a running query, so it can't borrow the connection. A cancel can arrive too late, or hit the next query. The query fails with `57014` (add a name to `SqlState`). `SET statement_timeout` already covers simple timeouts: say so in the README. `RowStream` could then offer to cancel instead of discarding rows when it is left early; inside a transaction that aborts the transaction.
-- **Tests**: cancel `SELECT pg_sleep(30)` from a second thread, then reuse the connection.
-
-## arrays
-
-- **Goal**: `List[Int]` as a parameter for `= ANY($1)`, and array columns read as `List[T]`.
-- **API**: `db.execute("... WHERE id = ANY($1)", ([1, 2, 3],))`.
-- **libpq**: none; text form `{1,2,NULL,"a b"}`.
-- **Touches**: `zou/types/to_sql.mojo`, `zou/types/from_sql.mojo`, `zou/oid.mojo`.
-- **Pitfalls**:
-  - `List[Byte]` already means `bytea`, so `List[UInt8]` can't mean `smallint[]`.
-  - `execute(sql, [1, 2])` means two parameters, `execute(sql, ([1, 2],))` one array. Document this prominently.
-  - Quote elements that are empty, contain `{},"\` or whitespace, or read `NULL` in any case.
-  - Nested arrays, and lower bounds other than 1 (`[0:2]={1,2,3}`).
-- **Tests**: round trips per element type, NULL elements, quoting, an empty array.
-
-## statement-reprepare
-
-- **Goal**: recover automatically when a schema change breaks a cached statement.
-- **API**: none. Today the first use after the change raises "cached plan must not change result type" and drops the statement from the cache; see `test_schema_change_drops_statement`.
-- **libpq**: none new.
-- **Touches**: `zou/statement.mojo` (`_run`), `zou/raw_statement.mojo`.
-- **Pitfalls**: only possible outside a transaction, since inside one the error has already aborted it. The error is 0A000, which other failures share, so check that the statement came from the cache and retry at most once. Column metadata must be refreshed.
-- **Tests**: extend that test: outside a transaction it succeeds, inside one it raises.
-
-## connection-health
-
-- **Goal**: find out whether a connection still works, and reconnect.
-- **API**: `db.is_closed()`, `db.reset()`, and a free function `ping(conninfo) -> ServerStatus`.
-- **libpq**: `PQstatus` (bound), `PQreset`, `PQpingParams`.
-- **Touches**: `zou/connection.mojo`, `zou/inner_connection.mojo`.
-- **Pitfalls**: `PQstatus` only notices a lost connection after a command fails. `PQreset` forgets prepared statements, so empty the cache without closing them on the server, and session state (`SET`, temporary tables, listens) is gone. A live `Statement` can't exist during `reset()` because it borrows the connection; keep it that way.
-- **Tests**: `pg_terminate_backend` (see `test_server_closes_connection`), then `reset()` and a cached statement.
-
-## listen-notify
-
-- **Goal**: receive `NOTIFY` messages.
-- **API**: `db.listen("channel")`, `db.notifications(timeout)` returning `Notification(channel, payload, pid)`.
-- **libpq**: `PQnotifies`, `PQconsumeInput`, `PQsocket` or `PQsocketPoll` (libpq 17), `PQfreemem` (bound).
-- **Touches**: new `zou/notify.mojo`; `PGnotify` is the first struct zou would read directly, so add its layout to `scripts/cabi_check.py`.
-- **Pitfalls**: `LISTEN` takes an identifier, so quote it with `quote_identifier`. Quoting preserves case where plain SQL doesn't. Messages only arrive between transactions. Some may already be queued before you wait, so check `PQnotifies` first.
-- **Tests**: two connections, a timeout, a payload, a channel with an odd name.
-
-## pipeline
-
-- **Goal**: send many statements without waiting for each reply. A big gain over slow networks.
-- **API**: `with db.pipeline() as p:` with `p.execute(...)` queued and results read afterwards. psycopg's `pipeline()` is a good model.
-- **libpq**: `PQenterPipelineMode`, `PQexitPipelineMode`, `PQpipelineSync`, `PQsendFlushRequest`, `PQsendQueryParams`, `PQsendQueryPrepared`, `PQsendPrepare`, `PQgetResult`, `PQsetnonblocking`, `PQflush`.
-- **Touches**: new `zou/pipeline.mojo`, `zou/inner_connection.mojo`, `zou/libpq/types.mojo` (`PGRES_PIPELINE_SYNC`, `PGRES_PIPELINE_ABORTED`).
-- **Pitfalls**: `PQexec` and other synchronous calls fail in this mode. After an error, everything until the next sync is skipped. Sending a lot without reading can deadlock unless the connection is nonblocking. Without `BEGIN`, a segment is one implicit transaction.
-- **Tests**: thousands of inserts, an error in the middle, use after leaving the mode.
-
-## server-cursors
-
-- **Goal**: scroll through a large result while running other statements on the connection, which `stream()` can't do.
-- **API**: `tx.cursor(sql, params)` with `fetch(n)`.
-- **libpq**: none: `DECLARE`, `FETCH`, `CLOSE`.
-- **Touches**: new `zou/cursor.mojo`, `zou/transaction.mojo`.
-- **Pitfalls**: needs a transaction unless declared `WITH HOLD`. Quote generated names. `CLOSE` fails in an aborted transaction, but the cursor is gone then anyway.
-- **Tests**: fetch in batches while inserting on the same connection.
-
-## transaction-prepare
-
-- **Goal**: `tx.prepare(...)` instead of `tx.conn[].prepare(...)`.
-- **API**: `prepare` and `prepare_cached` on `Transaction` and `Savepoint`.
-- **libpq**: none.
-- **Touches**: `zou/transaction.mojo`.
-- **Pitfalls**: slight tried this and found no return type the compiler accepts: the origin through `self.conn[]` differs from `Self.conn_origin`. Retry with newer Mojo versions, or consider `rebind`.
-- **Tests**: a prepared statement inside a transaction and a savepoint.
 
 ## column-metadata
 
@@ -150,7 +66,6 @@ Features left out of the first version, written so that Claude (or anyone) can t
 - **Touches**: new `zou/pool.mojo`.
 - **Pitfalls**: roll back an open transaction before returning a connection, and consider `DISCARD ALL`, which also drops prepared statements, so flush the cache. **Decide** whether this belongs in zou; it depends on how mature Mojo's threading primitives are.
 - **Tests**: a connection returned in the middle of a transaction, a dead one, exhaustion.
-- **Depends on**: connection-health.
 
 ## async
 

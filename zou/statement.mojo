@@ -133,12 +133,54 @@ struct Statement[conn: MutOrigin](Movable):
             ZouError: If the server reports an error.
         """
         try:
-            if self.stmt.name:
-                return self.connection[].db.exec_prepared(self.stmt.name.copy(), self.stmt.parameters)
-            return self.connection[].db.exec_params(self.stmt.parsed.sql.copy(), self.stmt.parameters)
+            return self._run_once()
         except e:
-            self._forget_if_stale(e.code)
+            if not self._prepare_again_if_stale(e):
+                raise _statement_error(e^, self.stmt.parsed)
+        try:
+            return self._run_once()
+        except e:
             raise _statement_error(e^, self.stmt.parsed)
+
+    def _run_once(mut self) raises PostgresError -> RawResult:
+        if self.stmt.name:
+            return self.connection[].db.exec_prepared(self.stmt.name.copy(), self.stmt.parameters)
+        return self.connection[].db.exec_params(self.stmt.parsed.sql.copy(), self.stmt.parameters)
+
+    def _prepare_again_if_stale(mut self, error: PostgresError) raises ZouError -> Bool:
+        """Called when running the statement failed. Prepares it again if that can help, and it came from the cache.
+
+        A cached statement can have been prepared long ago. A schema change can have changed its columns since, or
+        something else, such as `DISCARD ALL`, closed it.
+
+        Args:
+            error: Why it failed.
+
+        Returns:
+            True if the statement was prepared again. It did not run, so running it now doesn't run it twice.
+
+        Raises:
+            ZouError: If the server now rejects the SQL.
+        """
+        if not self.cache_key or not self.stmt.name or not error.code:
+            return False
+        var code = error.code.value()
+        # Other errors share these codes, and come from statements that did run. A procedure can even have committed.
+        var stale = (
+            code == SqlState.FEATURE_NOT_SUPPORTED
+            and error.routine
+            and error.routine.value() == "RevalidateCachedQuery"
+        ) or (code == SqlState.INVALID_SQL_STATEMENT_NAME and self.stmt.name in error.message)
+        # Inside a transaction, the error has aborted it, and nothing can run until it is rolled back.
+        if not stale or not self.connection[].is_autocommit():
+            self._forget_if_stale(code)
+            return False
+        try:
+            self.stmt.prepare_again(self.connection[].db)
+        except e:
+            self.cache_key = None
+            raise _statement_error(e^, self.stmt.parsed)
+        return True
 
     def _forget_if_stale(mut self, code: Optional[SqlState]):
         """Keeps the statement out of the cache if running it failed because it is of no more use.
@@ -432,6 +474,15 @@ struct Statement[conn: MutOrigin](Movable):
                 String(t"chunk_size must be at least 1, not {chunk_size}"), SqlState.INVALID_PARAMETER_VALUE
             )
         try:
+            return self._stream_once(chunk_size)
+        except e:
+            var error = e.postgres_error()
+            if not error or not self._prepare_again_if_stale(error.value()):
+                raise e^
+        return self._stream_once(chunk_size)
+
+    def _stream_once(mut self, chunk_size: Int) raises ZouError -> RowStream[origin_of(self, self.connection[])]:
+        try:
             if self.stmt.name:
                 self.connection[].db.send_prepared(self.stmt.name.copy(), self.stmt.parameters, chunk_size)
             else:
@@ -442,12 +493,8 @@ struct Statement[conn: MutOrigin](Movable):
         var stream = RowStream(
             self.connection.unsafe_origin_cast[origin_of(self, self.connection[])](), self.stmt.parsed.copy()
         )
-        try:
-            # Wait for the first rows, so that a mistake in the SQL is raised here.
-            stream._fetch()
-        except e:
-            self._forget_if_stale(e.code())
-            raise e^
+        # Wait for the first rows, so that a mistake in the SQL is raised here.
+        stream._fetch()
         return stream^
 
     def stream[

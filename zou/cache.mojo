@@ -166,6 +166,11 @@ struct StatementCache(not Deinitable else "StatementCache must be explicitly des
         while len(self.entries) > 0:
             self.entries.pop().finalize(conn)
 
+    def clear(mut self):
+        """Empties the cache without closing its statements on the server, where they no longer exist."""
+        while len(self.entries) > 0:
+            self.entries.pop().forget()
+
     def forget(deinit self):
         """Destroys the cache without closing its statements on the server, which does so when the connection ends."""
         self.entries^.deinit_with(_forget_entry)
