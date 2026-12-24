@@ -1,0 +1,84 @@
+[workspace]
+name = "zou"
+version = "0.1.0"
+description = "Mojo PostgreSQL client built on libpq bindings."
+authors = ["Mikhail Tavarez <miktavarez@gmail.com>"]
+channels = [
+    "https://conda.modular.com/max",
+    "https://forge.mojolang.org",
+    "conda-forge"
+]
+platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
+license = "MIT"
+license-file = "LICENSE"
+readme = "README.md"
+homepage = "https://github.com/thatstoasty/zou"
+repository = "https://github.com/thatstoasty/zou"
+preview = ["pixi-build"]
+
+[tasks]
+# Tests and examples need a server. `scripts/with_postgres.py` starts a throwaway one for the command it runs, or uses
+# the server in ZOU_TEST_DATABASE_URL if that is set.
+# Extra arguments go to the test runner (`pixi run tests -h`).
+tests = "mkdir -p build && mojo build -I test scripts/run_tests.mojo -o build/run_tests && python3 scripts/with_postgres.py ./build/run_tests"
+examples = "python3 scripts/with_postgres.py sh -c 'for f in examples/*.mojo; do echo \"== $f\"; mojo -D ASSERT=all -I . \"$f\" || exit 1; done'"
+# Opens a shell with PGHOST etc. pointing at a throwaway server, e.g. to run `psql` or a single file.
+postgres_shell = "python3 scripts/with_postgres.py $SHELL"
+
+# Built rather than `mojo run`, which makes each `mojo build` it starts several times slower.
+test_readme_examples = "sh -c 'mkdir -p build && mojo build scripts/test_readme_examples.mojo -o build/test_readme_examples && ./build/test_readme_examples'"
+# Imports can resolve differently from a precompiled package, which is what users install.
+test_package = "mkdir -p build/package && mojo precompile zou -o build/package/zou.mojoc && python3 scripts/with_postgres.py sh -c 'for t in connection types; do mojo -I build/package -I test test/test_$t.mojo || exit 1; done'"
+cabi_check = "python3 scripts/cabi_check.py"
+all_tests = [{ task = "tests" }, { task = "test_package" }, { task = "test_readme_examples" }, { task = "cabi_check" }]
+
+# Linting and Formatting
+[feature.lint.tasks]
+lint_docs = "python3 scripts/lint_docs.py"
+check_imports = "python3 scripts/check_unused_imports.py"
+mojo_format = "mojo format zou --line-length 120"
+sort_imports = "isort **/*.mojo -m 3 --line-length 120 --lines-after-imports 2 --trailing-comma"
+format = [{ task = "mojo_format" }, { task = "sort_imports" }]
+
+[package]
+name = { workspace = true }
+version = { workspace = true }
+description = { workspace = true }
+authors = { workspace = true }
+homepage = { workspace = true }
+license = { workspace = true }
+license-file = { workspace = true }
+readme = { workspace = true }
+repository = { workspace = true }
+publish = true
+
+[package.build]
+backend = { name = "pixi-build-mojo", version = ">=0.2.10.20261221", channels = ["https://prefix.dev/pixi-build-backends", "conda-forge"] }
+
+[dependencies]
+mojo = ">=1.3.0,<1.4.0"
+# 17 is the first libpq with PQclosePrepared.
+libpq = ">=17"
+
+[package.build-dependencies]
+mojo-compiler = ">=1.3.0,<1.4.0"
+libpq = ">=17"
+
+[package.host-dependencies]
+mojo-compiler = ">=1.3.0,<1.4.0"
+libpq = ">=17"
+
+[package.run-dependencies]
+mojo-compiler = ">=1.3.0,<1.4.0"
+libpq = ">=17"
+
+# The server binaries (initdb, pg_ctl) that scripts/with_postgres.py runs.
+[feature.test.dependencies]
+postgresql = ">=17"
+
+[feature.lint.dependencies]
+isort = ">=8.0.1,<9"
+
+[environments]
+default = { features = ["test"], solve-group = "default" }
+lint = { features = ["lint"], solve-group = "default" }

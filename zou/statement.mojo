@@ -1,0 +1,632 @@
+"""SQL statement wrapper."""
+from zou.bind import BindIndexError
+from zou.connection import Connection
+from zou.enums import DataType
+from zou.error import (
+    BindError,
+    ExecuteReturnedResultsError,
+    PostgresError,
+    QueryReturnedMoreThanOneRowError,
+    QueryReturnedNoRowsError,
+    ZouError,
+    _statement_error,
+)
+from zou.inner_connection import Parameter
+from zou.libpq.types import Oid
+from zou.params import List, Params
+from zou.raw_statement import RawStatement
+from zou.result import RawResult
+from zou.row import (
+    InvalidColumnIndexError,
+    InvalidColumnNameError,
+    MappedRows,
+    Rows,
+    RowTransformFn,
+    TypedRows,
+    _eq_ignore_ascii_case,
+)
+from zou.sqlstate import SqlState
+from zou.types.from_sql import FromSQL
+from zou.types.to_sql import ToSQL, ToSQLError
+from zou.util import MoveDestructible
+
+
+struct Statement[conn: MutOrigin](Movable):
+    """A prepared SQL statement that can be executed multiple times with different parameters.
+
+    The statement lives on the server until it is dropped, or for one from `Connection.prepare_cached()`,
+    until it leaves the connection's cache.
+
+    Parameters:
+        conn: The origin of the connection that created this statement, used for lifetime management.
+    """
+
+    var connection: Pointer[Connection, Self.conn]
+    """A pointer to the connection that created this statement."""
+    var stmt: RawStatement
+    """The raw statement."""
+    var cache_key: Optional[String]
+    """The key this statement is cached under, if it came from `Connection.prepare_cached()`.
+
+    When set, dropping the statement returns it to the connection's statement cache
+    instead of closing it.
+    """
+
+    def __init__(
+        out self,
+        connection: Pointer[Connection, Self.conn],
+        var stmt: RawStatement,
+        var cache_key: Optional[String] = None,
+    ):
+        """Initializes a new Statement with the given connection and raw statement.
+
+        Args:
+            connection: A pointer to the connection.
+            stmt: The raw statement.
+            cache_key: The statement cache key, if the statement came from `Connection.prepare_cached()`.
+        """
+        self.connection = connection
+        self.stmt = stmt^
+        self.cache_key = cache_key^
+
+    def __deinit__(deinit self):
+        """Closes the statement on the server, or returns it to the connection's statement cache if it
+        came from `Connection.prepare_cached()`.
+
+        Errors are ignored. To handle them, call `finalize()` before the statement goes out of scope.
+        """
+        if self.cache_key:
+            # The statement holds a mutable borrow of the connection for its whole lifetime,
+            # so writing to the connection's cache through it does not alias any other access.
+            self.connection[].cache.put(self.cache_key.take(), self.stmt^)
+            return
+        try:
+            self.stmt^.finalize()
+        except:
+            pass
+
+    def discard(deinit self):
+        """Closes the statement without returning it to the statement cache.
+
+        For a statement from `Connection.prepare_cached()`, use this when the statement
+        will not be needed again, so it does not take up a cache slot. For any other
+        statement it is the same as dropping it.
+        """
+        try:
+            self.stmt^.finalize()
+        except:
+            pass
+
+    def finalize(deinit self) raises PostgresError:
+        """Closes the statement on the server.
+
+        Raises:
+            PostgresError: If the server can't be reached.
+        """
+        self.stmt^.finalize()
+
+    def __repr__(self) -> String:
+        """Returns a string representation of the statement for debugging purposes.
+
+        Returns:
+            A string representation of the statement.
+        """
+        return String(t"Statement({self.sql()})")
+
+    def sql(self) -> ref[self.stmt.parsed.original] String:
+        """Returns the SQL text the statement was prepared from.
+
+        Returns:
+            The SQL as it was given to zou, before placeholders were rewritten.
+        """
+        return self.stmt.parsed.original
+
+    def _run(mut self) raises ZouError -> RawResult:
+        """Runs the statement with the parameters bound to it.
+
+        Returns:
+            The result.
+
+        Raises:
+            ZouError: If the server reports an error.
+        """
+        try:
+            if self.stmt.name:
+                return self.connection[].db.exec_prepared(self.stmt.name.copy(), self.stmt.parameters)
+            return self.connection[].db.exec_params(self.stmt.parsed.sql.copy(), self.stmt.parameters)
+        except e:
+            # After a schema change ("cached plan must not change result type") or `DEALLOCATE ALL` the statement
+            # is of no more use. Don't put it back in the cache, so that preparing it again helps.
+            if e.code:
+                var code = e.code.value()
+                if code == SqlState.FEATURE_NOT_SUPPORTED or code == SqlState.INVALID_SQL_STATEMENT_NAME:
+                    self.cache_key = None
+            raise _statement_error(e^, self.stmt.parsed)
+
+    def _bind[P: AnyType](mut self, params: P) raises BindError:
+        comptime assert conforms_to(P, Params), (
+            t"`params` must conform to the `Params` trait. {reflect[P].name()} does not implement `Params`. Try a tuple"
+            t" or a list of parameters."
+        )
+        params.bind(self)
+
+    def execute[P: AnyType](mut self, params: P = ()) raises ZouError -> Int64:
+        """Executes the statement with the given parameters and returns the number of affected rows.
+
+        This method is intended for statements that don't return rows (INSERT, UPDATE, DELETE).
+        For SELECT statements, and for anything with a RETURNING clause, use `query()` or `one_row()` instead.
+
+        Parameters:
+            P: The type of the parameters to bind. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+
+        Args:
+            params: Parameters to bind to the statement. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+
+        Returns:
+            The number of rows that were changed, inserted, or deleted.
+
+        Raises:
+            ExecuteReturnedResultsError: If the statement returns rows. A prepared statement is not run in that case.
+            PostgresError: If the server reports an error.
+            InvalidParameterCountError: If the number of parameters given doesn't match the statement.
+        """
+        self._bind(params)
+        if len(self.stmt.columns) > 0:
+            raise ExecuteReturnedResultsError()
+        var result = self._run()
+        # An unprepared statement's columns are only known now.
+        if len(result.columns) > 0:
+            raise ExecuteReturnedResultsError()
+        self.connection[]._changes = result.affected_rows()
+        return self.connection[]._changes
+
+    def _set_parameter(mut self, index: UInt, var parameter: Parameter) raises BindIndexError:
+        if index < 1 or index > UInt(len(self.stmt.parameters)):
+            raise BindIndexError(
+                t"Parameter index {index} is out of range for a statement with {len(self.stmt.parameters)} parameter(s)"
+            )
+        self.stmt.parameters[Int(index) - 1] = parameter^
+
+    def bind_null(mut self, index: UInt) raises BindError:
+        """Binds a NULL value to the specified parameter.
+
+        Args:
+            index: The 1-based index of the parameter to bind.
+
+        Raises:
+            BindIndexError: If the statement has no such parameter.
+        """
+        self._set_parameter(index, Parameter())
+
+    def bind_bool(mut self, index: UInt, value: Bool) raises BindError:
+        """Binds a boolean value to the specified parameter.
+
+        Args:
+            index: The 1-based index of the parameter to bind.
+            value: The value to bind.
+
+        Raises:
+            BindIndexError: If the statement has no such parameter.
+        """
+        self.bind_text(index, String("true" if value else "false"))
+
+    def bind_int64(mut self, index: UInt, value: Int64) raises BindError:
+        """Binds a 64-bit integer value to the specified parameter.
+
+        Args:
+            index: The 1-based index of the parameter to bind.
+            value: The value to bind.
+
+        Raises:
+            BindIndexError: If the statement has no such parameter.
+        """
+        self.bind_text(index, String(value))
+
+    def bind_double(mut self, index: UInt, value: Float64) raises BindError:
+        """Binds a double-precision float value to the specified parameter.
+
+        Args:
+            index: The 1-based index of the parameter to bind.
+            value: The value to bind.
+
+        Raises:
+            BindIndexError: If the statement has no such parameter.
+        """
+        self.bind_text(index, String(value))
+
+    def bind_text(mut self, index: UInt, value: StringSpan) raises BindError:
+        """Binds a value in text form to the specified parameter.
+
+        This works for every type: the server parses the text as whatever type the parameter has.
+
+        Args:
+            index: The 1-based index of the parameter to bind.
+            value: The value to bind. It is copied.
+
+        Raises:
+            BindIndexError: If the statement has no such parameter.
+            ToSQLError.nul_byte: If the text contains a NUL byte.
+        """
+        if Byte(0) in value.as_bytes():
+            raise ToSQLError.nul_byte()
+        self._set_parameter(index, Parameter(value.as_bytes(), is_binary=False))
+
+    def bind_blob(mut self, index: UInt, value: ImmSpan[Byte, _]) raises BindError:
+        """Binds bytes to the specified parameter.
+
+        They are sent in Postgres' binary format, which for a `bytea` parameter is just the bytes.
+
+        Args:
+            index: The 1-based index of the parameter to bind.
+            value: The bytes to bind. They are copied.
+
+        Raises:
+            BindIndexError: If the statement has no such parameter.
+        """
+        self._set_parameter(index, Parameter(value, is_binary=True))
+
+    def bind_parameter[T: AnyType](mut self, parameter: T, index: UInt) raises BindError:
+        """Binds a parameter to a specific position in the statement.
+
+        Parameters:
+            T: The type of the parameter to bind. Must conform to `ToSQL`.
+
+        Args:
+            parameter: The parameter value to bind. Must conform to `ToSQL`.
+            index: The 1-based position where to bind the parameter.
+
+        Raises:
+            BindIndexError: If the statement has no such parameter.
+            ToSQLError: If converting the parameter to a Postgres value fails.
+        """
+        comptime assert conforms_to(
+            T, ToSQL
+        ), t"`parameter` must conform to `ToSQL` trait. {reflect[T].name()} does not implement `ToSQL`."
+        var output = parameter.to_sql()
+        match output:
+            case .owned(owned):
+                match owned:
+                    case .null():
+                        self.bind_null(index)
+                    case .boolean(value):
+                        self.bind_bool(index, value)
+                    case .integer(value):
+                        self.bind_int64(index, value)
+                    case .real(value):
+                        self.bind_double(index, value)
+                    case .numeric(value):
+                        self.bind_text(index, value)
+                    case .text(value):
+                        self.bind_text(index, value)
+                    case .blob(value):
+                        self.bind_blob(index, Span(value))
+            case .borrowed(borrowed):
+                match borrowed:
+                    case .null():
+                        self.bind_null(index)
+                    case .boolean(value):
+                        self.bind_bool(index, value)
+                    case .integer(value):
+                        self.bind_int64(index, value)
+                    case .real(value):
+                        self.bind_double(index, value)
+                    case .numeric(value):
+                        self.bind_text(index, value)
+                    case .text(value):
+                        self.bind_text(index, value)
+                    case .blob(value):
+                        self.bind_blob(index, value)
+
+    def bind_parameter_count(self) -> Int32:
+        """Returns the number of parameters in the statement.
+
+        Returns:
+            The highest parameter number the SQL uses, counting names as numbered.
+        """
+        return Int32(len(self.stmt.parameters))
+
+    def parameter_index(self, name: String) -> Optional[UInt]:
+        """Returns the index of the parameter with the specified name.
+
+        Args:
+            name: The name of the parameter, including its colon, e.g. `:id`.
+
+        Returns:
+            The 1-based index of the parameter, or None if there is none with the name.
+        """
+        return self.stmt.parsed.parameter_index(name)
+
+    def parameter_name(self, index: UInt) -> Optional[String]:
+        """Returns the name of a parameter, including its colon.
+
+        The reverse of `parameter_index`.
+
+        Args:
+            index: The 1-based parameter index.
+
+        Returns:
+            The name, or None for a parameter that is only used by number or an index out of range.
+        """
+        if index < 1 or index > UInt(len(self.stmt.parsed.names)):
+            return None
+        return self.stmt.parsed.names[Int(index) - 1].copy()
+
+    def clear_bindings(mut self):
+        """Sets every parameter back to NULL."""
+        self.stmt.clear_bindings()
+
+    def reset(mut self):
+        """Does nothing: a statement can always be run again. Kept so code written for slight still compiles."""
+        pass
+
+    def query[P: AnyType, //](mut self, params: P = ()) raises ZouError -> Rows:
+        """Runs the statement as a query and returns its rows.
+
+        The server's answer is read in full before this returns. An error while running the query is
+        therefore raised here, and never while iterating over the rows.
+
+        Parameters:
+            P: The type of the parameters to bind. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+
+        Args:
+            params: Parameters to bind to the statement. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+
+        Returns:
+            The rows, which don't borrow the statement.
+
+        Raises:
+            PostgresError: If the server reports an error.
+            InvalidParameterCountError: If the number of parameters given doesn't match the statement.
+        """
+        self._bind(params)
+        return Rows(self._run())
+
+    def query[
+        T: Movable,
+        F: RowTransformFn[T],
+        P: AnyType,
+        //,
+    ](mut self, var transform: F, params: P = ()) raises ZouError -> MappedRows[T, F]:
+        """Executes the query and returns a mapped iterator that transforms each row.
+
+        This method applies a transformation function to each row returned by the query,
+        allowing you to convert database rows into custom types.
+
+        Parameters:
+            T: The type that each row will be transformed into.
+            F: The type of the transform function.
+            P: The type of the parameters to bind. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+
+        Args:
+            transform: A function (or capturing closure) that takes a `Row` and returns a `T`.
+            params: Parameters to bind to the statement. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+
+        Returns:
+            A MappedRows iterator that yields transformed values of type T.
+
+        Raises:
+            PostgresError: If the server reports an error.
+            InvalidParameterCountError: If the number of parameters given doesn't match the statement.
+        """
+        return self.query(params).map(transform^)
+
+    def query[
+        P: AnyType,
+        //,
+        T: MoveDestructible,
+    ](mut self, params: P = ()) raises ZouError -> TypedRows[T]:
+        """Executes the query and returns a mapped iterator that transforms each row.
+
+        This method applies a transformation function to each row returned by the query,
+        allowing you to convert database rows into custom types.
+
+        Parameters:
+            P: The type of the parameters to bind. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+            T: The type that each row will be transformed into.
+
+        Args:
+            params: Parameters to bind to the statement. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+
+        Returns:
+            A MappedRows iterator that yields transformed values of type T.
+
+        Raises:
+            PostgresError: If the server reports an error.
+            InvalidParameterCountError: If the number of parameters given doesn't match the statement.
+        """
+        return TypedRows[T](self.query(params))
+
+    def exists[P: AnyType](mut self, params: P = ()) raises ZouError -> Bool:
+        """Checks if the query returns at least one row.
+
+        This is a convenience method that executes the query and returns True
+        if any rows are found, False otherwise. Every row is
+        fetched, so add `LIMIT 1` to a query that can return many.
+
+        Parameters:
+            P: The type of the parameters to bind. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+
+        Args:
+            params: Parameters to bind to the statement. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+
+        Returns:
+            True if the query returns at least one row, False otherwise.
+
+        Raises:
+            PostgresError: If the server reports an error.
+            InvalidParameterCountError: If the number of parameters given doesn't match the statement.
+        """
+        var rows = self.query(params)
+        if rows.next():
+            return True
+        return False
+
+    def one_row[
+        T: Movable & Deinitable, F: RowTransformFn[T], P: AnyType, //
+    ](mut self, var transform: F, params: P = ()) raises ZouError -> T:
+        """Executes a SQL query and returns a single row.
+
+        Parameters:
+            T: The type that the single row will be transformed into.
+            F: The type of the transform function.
+            P: The type of the parameters to bind. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+
+        Args:
+            transform: A function (or capturing closure) that takes a `Row` and returns a `T`.
+            params: The parameters to bind to the SQL query. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+
+        Returns:
+            The single row returned by the query.
+
+        Raises:
+            QueryReturnedNoRowsError: Query returned no rows.
+            QueryReturnedMoreThanOneRowError: Query returned more than one row.
+            PostgresError: If the server reports an error.
+            InvalidParameterCountError: If the number of parameters given doesn't match the statement.
+        """
+        var rows = self.query(transform^, params)
+        if not rows._advance():
+            raise QueryReturnedNoRowsError()
+        var row = rows._current()
+        if rows._advance():
+            raise QueryReturnedMoreThanOneRowError()
+        return row^
+
+    def maybe_one_row[
+        T: Movable, F: RowTransformFn[T], P: AnyType, //
+    ](mut self, var transform: F, params: P = ()) raises ZouError -> Optional[T]:
+        """Executes a SQL query and returns a single row, or None if no rows are returned.
+
+        Parameters:
+            T: The type that the single row will be transformed into.
+            F: The type of the transform function.
+            P: The type of the parameters to bind. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+
+        Args:
+            transform: A function (or capturing closure) that takes a `Row` and returns a `T`.
+            params: The parameters to bind to the SQL query. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+
+        Returns:
+            The single row returned by the query, or None if the query returned no rows.
+
+        Raises:
+            PostgresError: If the server reports an error.
+            InvalidParameterCountError: If the number of parameters given doesn't match the statement.
+        """
+        var rows = self.query(transform^, params)
+        return rows.next()
+
+    def one_column[T: Movable, P: AnyType](mut self, params: P = ()) raises ZouError -> T:
+        """Fetches a single column from the first row of the result set.
+
+        This is a convenience method for queries that return a single scalar
+        value (e.g., `SELECT count(*) FROM users`), avoiding the need to
+        define a transform function.
+
+        Parameters:
+            T: The type to retrieve the value as. Must conform to `FromSQL`.
+            P: The type of the parameters to bind. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+
+        Args:
+            params: The parameters to bind to the SQL query. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+
+        Returns:
+            The value of the first column in the first row of the result set.
+
+        Raises:
+            QueryReturnedNoRowsError: Query returned no rows.
+            PostgresError: If the server reports an error.
+            InvalidParameterCountError: If the number of parameters given doesn't match the statement.
+        """
+        comptime assert conforms_to(
+            T, FromSQL
+        ), t"`T` must conform to the `FromSQL` trait. {reflect[T].name()} does not implement `FromSQL`."
+        var rows = self.query(params)
+        guard case .some(row) = rows.next() else:
+            raise QueryReturnedNoRowsError()
+        return row.get[T](0)
+
+    def column_count(self) -> UInt:
+        """Returns the number of columns in the result set.
+
+        Returns:
+            The number of columns the statement returns; 0 if it does not return rows.
+        """
+        return UInt(len(self.stmt.columns))
+
+    def _check_column_index(self, idx: UInt) raises InvalidColumnIndexError:
+        if idx >= self.column_count():
+            raise InvalidColumnIndexError(Int(idx), Int(self.column_count()))
+
+    def column_name(self, idx: UInt) raises InvalidColumnIndexError -> String:
+        """Returns the name of the column at the specified index.
+
+        Args:
+            idx: The column index (0-based).
+
+        Returns:
+            The name of the column.
+
+        Raises:
+            InvalidColumnIndexError: If the column index is out of bounds.
+        """
+        self._check_column_index(idx)
+        return self.stmt.columns[Int(idx)].name.copy()
+
+    def column_names(self) -> List[String]:
+        """Get all the column names in the result set of the prepared statement.
+
+        Returns:
+            A list of column names.
+        """
+        var names = List[String](capacity=len(self.stmt.columns))
+        for column in self.stmt.columns:
+            names.append(column.name.copy())
+        return names^
+
+    def column_index(self, name: StringSpan) raises InvalidColumnNameError -> UInt:
+        """Returns the index of the first column with the specified name, ignoring ASCII case.
+
+        Args:
+            name: The name of the column.
+
+        Returns:
+            The column index (0-based).
+
+        Raises:
+            InvalidColumnNameError: If no column with the specified name exists.
+        """
+        for i in range(len(self.stmt.columns)):
+            if _eq_ignore_ascii_case(name.as_bytes(), self.stmt.columns[i].name.as_bytes()):
+                return UInt(i)
+        raise InvalidColumnNameError(String(name))
+
+    def column_type(self, idx: UInt) raises InvalidColumnIndexError -> DataType:
+        """Returns how zou reads the values of a column.
+
+        Args:
+            idx: The column index (0-based).
+
+        Returns:
+            The kind of value. Any value can also be NULL.
+
+        Raises:
+            InvalidColumnIndexError: If the column index is out of bounds.
+        """
+        self._check_column_index(idx)
+        return self.stmt.columns[Int(idx)].data_type()
+
+    def column_oid(self, idx: UInt) raises InvalidColumnIndexError -> Oid:
+        """Returns the OID of a column's Postgres type, i.e. its row in `pg_type`.
+
+        Args:
+            idx: The column index (0-based).
+
+        Returns:
+            The OID.
+
+        Raises:
+            InvalidColumnIndexError: If the column index is out of bounds.
+        """
+        self._check_column_index(idx)
+        return self.stmt.columns[Int(idx)].oid

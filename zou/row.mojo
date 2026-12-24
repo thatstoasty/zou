@@ -1,0 +1,919 @@
+"""Result rows."""
+from std.builtin.rebind import downcast
+from std.memory import ArcPointer
+from zou.error import ColumnConversionError, ColumnError, ZouError
+from zou.result import RawResult
+from zou.types.from_sql import FromSQL, FromSQLError
+from zou.types.value_ref import ValueRef
+from zou.util import MoveDestructible
+
+
+@fieldwise_init
+struct InvalidColumnIndexError(Copyable, Writable):
+    """An error type for a column index that is out of range for the result set."""
+
+    var index: Int
+    """The column index that was requested."""
+    var column_count: Int
+    """The number of columns in the result set."""
+
+    def write_to(self, mut writer: Some[Writer]):
+        """Writes the error message to the provided writer.
+
+        Args:
+            writer: A mutable reference to a Writer where the error message will be written.
+        """
+        writer.write(
+            t"InvalidColumnIndexError: column index {self.index} is out of range for a result with"
+            t" {self.column_count} column(s)."
+        )
+
+
+@fieldwise_init
+struct InvalidColumnNameError(Copyable, Writable):
+    """An error type for invalid column name indexing."""
+
+    var column: String
+    """The name of the column that was attempted to be accessed."""
+
+    def write_to(self, mut writer: Some[Writer]):
+        """Writes the error message to the provided writer.
+
+        Args:
+            writer: A mutable reference to a Writer where the error message will be written.
+        """
+        writer.write(t"InvalidColumnNameError: Name provided does not match any column. Column name: {self.column}")
+
+
+def _eq_ignore_ascii_case(a: ImmSpan[Byte, _], b: ImmSpan[Byte, _]) -> Bool:
+    """Compares two byte spans, ignoring the case of ASCII letters."""
+    if len(a) != len(b):
+        return False
+    for i in range(len(a)):
+        var x = a[i]
+        var y = b[i]
+        if x != y and not (x ^ y == 0x20 and 97 <= (x | 0x20) <= 122):
+            return False
+    return True
+
+
+trait RowIndex:
+    """A trait for types that can be used to index columns in a Row."""
+
+    def idx(self, row: Row) raises ColumnError -> UInt:
+        """Convert this index type to a UInt column index.
+
+        Args:
+            row: The row to index into.
+
+        Returns:
+            A UInt representing the column index (0-based).
+
+        Raises:
+            ZouError: If the index cannot be converted to a valid column index.
+        """
+        ...
+
+
+__extension SIMD(RowIndex):
+    def idx(self, row: Row) raises ColumnError -> UInt:
+        """Convert this index type to a UInt column index.
+
+        Args:
+            self: Temporary docstring due to extension bug.
+            row: The row to index into.
+
+        Returns:
+            A UInt representing the column index (0-based).
+
+        Raises:
+            InvalidColumnIndexError: If the index cannot be converted to a valid column index.
+        """
+        comptime assert Self.length == 1, "RowIndex must be a scalar SIMD value (length == 1)."
+        if self < 0 or UInt(self) >= row.column_count():
+            raise InvalidColumnIndexError(Int(self), Int(row.column_count()))
+
+        return UInt(self)
+
+
+__extension String(RowIndex):
+    def idx(self, row: Row) raises ColumnError -> UInt:
+        """Convert this index type to a UInt column index.
+
+        Args:
+            self: Temporary docstring due to extension bug.
+            row: The row to index into.
+
+        Returns:
+            A UInt representing the column index (0-based).
+
+        Raises:
+            InvalidColumnNameError: If no column with the specified name exists.
+            InvalidColumnIndexError: If the column index is out of bounds.
+        """
+        return row.column_index(self)
+
+
+__extension StringSpan(RowIndex):
+    def idx(self, row: Row) raises ColumnError -> UInt:
+        """Convert this index type to a UInt column index.
+
+        Args:
+            self: Temporary docstring due to extension bug.
+            row: The row to index into.
+
+        Returns:
+            A UInt representing the column index (0-based).
+
+        Raises:
+            InvalidColumnNameError: If no column with the specified name exists.
+            InvalidColumnIndexError: If the column index is out of bounds.
+        """
+        return row.column_index(self)
+
+
+@fieldwise_init
+struct RowTransformError(Copyable, Writable):
+    """An error that occurs during the transformation of a Row into a value of type T."""
+
+    var error: Error
+    """The underlying error that caused the transformation to fail."""
+
+
+comptime RowTransformFn[T: Movable] = def(Row) raises -> T
+"""A function signature trait for a function that transforms a Row into a value of type T.
+
+It has no `thin`, so it is a trait rather than a function pointer type: plain functions and
+capturing closures both conform, e.g. `def f(row: Row) raises -> T` or a nested
+`def f(row: Row) raises {var x} -> T`. Pass one as an argument, `stmt.query(f)`.
+Any error it raises is wrapped in a `RowTransformError`.
+
+Parameters:
+    T: The target type to transform the Row into.
+"""
+
+
+struct Row(ImplicitlyCopyable, Writable):
+    """Represents a single row in the result set of a SQL query.
+
+    Use `get[T]()` to read a column: `get[String]()`, `get[List[Byte]]()`, `get[Int64]()`, or
+    `get[Optional[Int64]]()` for a nullable column. `get_ref()` reads one without copying text or bytes.
+
+    The whole result is in memory, and every `Row` shares ownership of it. A `Row` therefore stays valid
+    for as long as you keep it, even after the statement has run again or the connection is closed. It
+    also keeps the memory of the entire result in use, so copy out what you need to hold on to.
+    """
+
+    var _result: ArcPointer[RawResult]
+    """The result the row belongs to."""
+    var _index: Int
+    """The 0-based position of the row in the result."""
+
+    def __init__(out self, result: ArcPointer[RawResult], index: Int):
+        """Creates a row.
+
+        Args:
+            result: The result the row belongs to.
+            index: The 0-based position of the row. Must be in range.
+        """
+        self._result = result
+        self._index = index
+
+    def column_count(self) -> UInt:
+        """Returns the number of columns.
+
+        Returns:
+            The number of columns.
+        """
+        return UInt(len(self._result[].columns))
+
+    def column_name(self, idx: UInt) raises InvalidColumnIndexError -> String:
+        """Returns the name of a column.
+
+        Args:
+            idx: The column index (0-based).
+
+        Returns:
+            The name.
+
+        Raises:
+            InvalidColumnIndexError: If the column index is out of bounds.
+        """
+        self._check_index(idx)
+        return self._result[].columns[Int(idx)].name.copy()
+
+    def column_index(self, name: StringSpan) raises InvalidColumnNameError -> UInt:
+        """Returns the index of the first column with the given name, ignoring ASCII case.
+
+        Args:
+            name: The name of the column.
+
+        Returns:
+            The column index (0-based).
+
+        Raises:
+            InvalidColumnNameError: If no column with the specified name exists.
+        """
+        for i in range(len(self._result[].columns)):
+            if _eq_ignore_ascii_case(name.as_bytes(), self._result[].columns[i].name.as_bytes()):
+                return UInt(i)
+        raise InvalidColumnNameError(String(name))
+
+    def _check_index(self, idx: UInt) raises InvalidColumnIndexError:
+        if idx >= self.column_count():
+            raise InvalidColumnIndexError(Int(idx), Int(self.column_count()))
+
+    def _value(self, idx: UInt) raises FromSQLError -> ValueRef[origin_of(self)]:
+        # The `ArcPointer` in `self` keeps the result alive for as long as `self` is.
+        return self._result[].value_ref(self._index, Int(idx)).unsafe_origin_cast[origin_of(self)]()
+
+    def write_to(self, mut writer: Some[Writer]):
+        """Writes a string representation of the row to the provided writer.
+
+        Args:
+            writer: A mutable reference to a Writer where the row representation will be written.
+        """
+        writer.write_string("(")
+        for i in range(self.column_count()):
+            if i > 0:
+                writer.write_string(", ")
+            # `Writable` can't raise, so a column that can't be read is written as an error.
+            try:
+                writer.write(self._value(UInt(i)))
+            except e:
+                writer.write("<error: ", e, ">")
+        writer.write_string(")")
+
+    def _conversion_error(self, idx: UInt, var error: FromSQLError) -> ColumnConversionError:
+        return ColumnConversionError(idx, self._result[].columns[Int(idx)].name.copy(), error^)
+
+    def get_ref(self, idx: Some[RowIndex]) raises ColumnError -> ValueRef[origin_of(self)]:
+        """Gets a borrowed `ValueRef` view of the specified column.
+
+        Text and bytes are not copied: the `ValueRef` points into the result, and keeps this `Row` alive.
+
+        Args:
+            idx: The column index (0-based) or name.
+
+        Returns:
+            A `ValueRef` borrowing the column's value.
+
+        Raises:
+            InvalidColumnIndexError: If the column index is out of bounds.
+            InvalidColumnNameError: If no column has the name.
+        """
+        var i = idx.idx(self)
+        self._check_index(i)
+        try:
+            return self._value(i)
+        except e:
+            raise self._conversion_error(i, e^)
+
+    def get[S: Movable, I: AnyType](self, idx: I) raises ColumnError -> S:
+        """Gets a value of type S from the specified column.
+
+        Parameters:
+            S: The type to convert the column value to. Must conform to `FromSQL`: the integer and
+               floating point types, String, Bool, List[Byte], NoneType, and Optional of any of them.
+            I: The type used to specify the column. Can be an integer (0-based), String, or StringSpan.
+
+        Args:
+            idx: The column index (0-based) or name.
+
+        Returns:
+            An object of type `S`.
+
+        Raises:
+            InvalidColumnIndexError: If the column index is out of bounds.
+            InvalidColumnNameError: If no column has the name.
+            ColumnConversionError: If the column value cannot be converted to type `S`.
+        """
+        comptime assert conforms_to(
+            S, FromSQL
+        ), t"S must implement `FromSQL`. {reflect[S].name()} does not implement `FromSQL`."
+        comptime assert conforms_to(
+            I, RowIndex
+        ), t"I must implement `RowIndex`. {reflect[I].name()} does not implement `RowIndex`."
+
+        var i = idx.idx(self)
+        self._check_index(i)
+        try:
+            return downcast[S, FromSQL](self._value(i))
+        except e:
+            raise self._conversion_error(i, e^)
+
+
+trait FallibleIterator(Deinitable, Movable):
+    """An iterator whose `next()` raises the errors it encounters.
+
+    Mojo `for` loops treat any error raised from `__next__` as the end of
+    iteration, so a `for` loop cannot surface a
+    failed row conversion. Types implementing this trait expose a raising
+    `next()`, and their `for`-loop iterators store the error that ended
+    iteration so it can be re-raised afterwards with `raise_if_error()`.
+    """
+
+    comptime Element: Movable
+    """The type of elements produced by this iterator."""
+
+    def _advance(mut self) raises ZouError -> Bool:
+        """Moves to the next element.
+
+        Split from `_current()` so callers never hold an empty
+        `Optional[Element]`, which cannot be dropped when `Element` is a
+        linear type.
+
+        Returns:
+            True if there is a next element, False when iteration is complete.
+
+        Raises:
+            ZouError: If advancing fails.
+        """
+        ...
+
+    def _current(mut self) raises ZouError -> Self.Element:
+        """Produces the element that `_advance()` just moved to.
+
+        Returns:
+            The current element.
+
+        Raises:
+            ZouError: If producing the element fails.
+        """
+        ...
+
+    def _set_error(mut self, var error: ZouError):
+        """Stores the error that ended a `for` loop over this iterator.
+
+        Args:
+            error: The error raised by `next()`.
+        """
+        ...
+
+
+struct BorrowedIterator[I: FallibleIterator, origin: MutOrigin](Iterator, Movable):
+    """A `for`-loop iterator over a `FallibleIterator` that is borrowed, not consumed.
+
+    Returned by `__iter__` when looping over a named variable, so the variable
+    is still available after the loop for `raise_if_error()`.
+
+    Parameters:
+        I: The underlying fallible iterator type.
+        origin: The origin of the borrowed iterator.
+    """
+
+    comptime Element = Self.I.Element
+    """The type of elements produced by this iterator."""
+
+    var inner: Pointer[Self.I, Self.origin]
+    """The borrowed fallible iterator."""
+
+    def __init__(out self, inner: Pointer[Self.I, Self.origin]):
+        """Initializes the iterator.
+
+        Args:
+            inner: The fallible iterator to borrow.
+        """
+        self.inner = inner
+
+    def __next__(mut self) raises StopIteration -> Self.Element:
+        """Returns the next element.
+
+        If the underlying `next()` raises, the error is stored on the borrowed
+        iterator and iteration stops.
+
+        Returns:
+            The next element.
+
+        Raises:
+            StopIteration: When there are no more elements, or an error occurred.
+        """
+        try:
+            if self.inner[]._advance():
+                return self.inner[]._current()
+        except e:
+            self.inner[]._set_error(e^)
+        raise StopIteration()
+
+
+struct OwnedIterator[I: FallibleIterator](Iterator, Movable):
+    """A `for`-loop iterator that takes ownership of a `FallibleIterator`.
+
+    Returned by `__iter__` when looping over a temporary (for example
+    `for x in stmt.query[T]():`). An error that ends such a loop cannot be
+    observed afterwards; loop over a named variable, or call `next()` or
+    `collect()`, when errors matter.
+
+    Parameters:
+        I: The underlying fallible iterator type.
+    """
+
+    comptime Element = Self.I.Element
+    """The type of elements produced by this iterator."""
+
+    var inner: Self.I
+    """The owned fallible iterator."""
+
+    def __init__(out self, var inner: Self.I):
+        """Initializes the iterator.
+
+        Args:
+            inner: The fallible iterator to take ownership of.
+        """
+        self.inner = inner^
+
+    def __next__(mut self) raises StopIteration -> Self.Element:
+        """Returns the next element.
+
+        Returns:
+            The next element.
+
+        Raises:
+            StopIteration: When there are no more elements, or an error occurred.
+        """
+        try:
+            if self.inner._advance():
+                return self.inner._current()
+        except e:
+            self.inner._set_error(e^)
+        raise StopIteration()
+
+
+struct Rows(Iterator, Movable):
+    """The rows produced by executing a query.
+
+    Step through them with `next()` or a `for` loop. The query has already finished and the rows are all
+    in memory, so iterating can't fail, stopping early costs nothing, and the statement and its
+    connection can be used for something else in the meantime.
+
+    ```mojo
+    from zou import Connection
+
+    def main() raises:
+        var db = Connection.open()
+        var stmt = db.prepare("SELECT 1 UNION ALL SELECT 2")
+        for row in stmt.query():
+            print(row.get[Int](0))
+    ```
+    """
+
+    comptime Element = Row
+    """The type of elements produced by this iterator."""
+
+    var _result: ArcPointer[RawResult]
+    """The query's result, shared with every `Row`."""
+    var _next: Int
+    """The position of the next row to return."""
+
+    def __init__(out self, var result: RawResult):
+        """Initializes the rows.
+
+        Args:
+            result: The query's result.
+        """
+        self._result = ArcPointer(result^)
+        self._next = 0
+
+    def next(mut self) -> Optional[Row]:
+        """Advances to the next row.
+
+        Returns:
+            The next row, or `None` once every row has been returned.
+        """
+        if self._next >= self._result[].row_count:
+            return None
+        self._next += 1
+        return Row(self._result, self._next - 1)
+
+    def __next__(mut self) raises StopIteration -> Row:
+        """Returns the next row.
+
+        Returns:
+            The next row.
+
+        Raises:
+            StopIteration: When there are no more rows.
+        """
+        guard case .some(row) = self.next() else:
+            raise StopIteration()
+        return row
+
+    def raise_if_error(self):
+        """Does nothing: iterating over rows can't fail. Kept so code written for slight still compiles."""
+        pass
+
+    def reset(mut self):
+        """Starts again from the first row, without running the query again."""
+        self._next = 0
+
+    def __iter__(mut self) -> RowsIterator[origin_of(self)]:
+        """Returns an iterator that borrows these rows, used when looping over a named variable.
+
+        Returns:
+            An iterator over the remaining rows.
+        """
+        return RowsIterator(Pointer(to=self))
+
+    def __iter__(var self) -> Self:
+        """Returns an iterator that takes ownership of these rows, used when looping over a temporary.
+
+        Returns:
+            The rows.
+        """
+        return self^
+
+    def map[T: Movable, F: RowTransformFn[T], //](var self, var transform: F) -> MappedRows[T, F]:
+        """Returns an iterator that transforms each row using the provided function.
+
+        Parameters:
+            T: The target type to map each row to.
+            F: The type of the transform function.
+
+        Args:
+            transform: A function (or capturing closure) that takes a `Row` and returns a `T`.
+
+        Returns:
+            An iterator that yields transformed rows.
+        """
+        return MappedRows(self^, transform^)
+
+    def as_type[T: MoveDestructible](var self) -> TypedRows[T]:
+        """Returns an iterator that converts each row into the struct `T`.
+
+        Parameters:
+            T: The target struct type to map each row to.
+
+        Returns:
+            An iterator that yields transformed rows.
+        """
+        return TypedRows[T](self^)
+
+
+struct RowsIterator[origin: MutOrigin](Iterator, Movable):
+    """A `for`-loop iterator over a borrowed `Rows`.
+
+    Parameters:
+        origin: The origin of the borrowed `Rows`.
+    """
+
+    comptime Element = Row
+    """The type of elements produced by this iterator."""
+
+    var rows: Pointer[Rows, Self.origin]
+    """The borrowed rows."""
+
+    def __init__(out self, rows: Pointer[Rows, Self.origin]):
+        """Initializes the iterator.
+
+        Args:
+            rows: The rows to borrow.
+        """
+        self.rows = rows
+
+    def __next__(mut self) raises StopIteration -> Row:
+        """Returns the next row.
+
+        Returns:
+            The next row.
+
+        Raises:
+            StopIteration: When there are no more rows.
+        """
+        return self.rows[].__next__()
+
+
+struct MappedRows[T: Movable, F: RowTransformFn[T]](FallibleIterator):
+    """An iterator that transforms rows using a mapping function.
+
+    Errors from `transform` are raised by `next()` and `collect()`. Because a `for` loop cannot
+    raise, it stops on the first error instead: loop over a named variable and call `raise_if_error()`
+    afterwards to check for one.
+
+    Parameters:
+        T: The target type to map each row to.
+        F: The type of the function applied to each row.
+    """
+
+    comptime Element = Self.T
+    """The type of elements produced by this iterator."""
+
+    var rows: Rows
+    """The underlying rows."""
+    var _current_row: Optional[Row]
+    """The row `_advance()` moved to."""
+    var error: Optional[ZouError]
+    """The error that ended a `for` loop over these rows, if any."""
+    var transform: Self.F
+    """The function to apply to each row."""
+
+    def __init__(out self, var rows: Rows, var transform: Self.F):
+        """Initializes a new MappedRows iterator.
+
+        Args:
+            rows: The underlying rows to transform.
+            transform: The function to apply to each row.
+        """
+        self.rows = rows^
+        self._current_row = None
+        self.error = None
+        self.transform = transform^
+
+    def next(mut self) raises ZouError -> Optional[Self.T]:
+        """Returns the next transformed row.
+
+        Returns:
+            The next row transformed by the mapping function, or `None` once
+            every row has been returned.
+
+        Raises:
+            RowTransformError: If the transformation fails.
+        """
+        if not self._advance():
+            return None
+        return self._current()
+
+    def _advance(mut self) raises ZouError -> Bool:
+        """Moves to the next row.
+
+        Returns:
+            True if there is a next row, False when done.
+        """
+        self._current_row = self.rows.next()
+        return Bool(self._current_row)
+
+    def _current(mut self) raises ZouError -> Self.T:
+        """Transforms the row `_advance()` moved to.
+
+        Returns:
+            The transformed row.
+
+        Raises:
+            RowTransformError: If the transformation fails.
+        """
+        try:
+            return self.transform(self._current_row.value())
+        except e:
+            raise ZouError(RowTransformError(e^))
+
+    def _set_error(mut self, var error: ZouError):
+        """Stores the error that ended a `for` loop.
+
+        Args:
+            error: The error raised by `next()`.
+        """
+        self.error = error^
+
+    def raise_if_error(self) raises ZouError:
+        """Re-raises the error that ended a `for` loop, if there was one.
+
+        Raises:
+            ZouError: The error that stopped iteration.
+        """
+        if self.error:
+            raise self.error.value().copy()
+
+    def reset(mut self):
+        """Starts again from the first row, without running the query again."""
+        self.rows.reset()
+        self.error = None
+
+    def __iter__(mut self) -> BorrowedIterator[Self, origin_of(self)]:
+        """Returns an iterator that borrows these rows.
+
+        Returns:
+            An iterator over the transformed rows.
+        """
+        return BorrowedIterator(Pointer(to=self))
+
+    def __iter__(var self) -> OwnedIterator[Self]:
+        """Returns an iterator that takes ownership of these rows.
+
+        Returns:
+            An iterator over the transformed rows.
+        """
+        return OwnedIterator(self^)
+
+    def collect(mut self) raises ZouError -> List[Self.T] where conforms_to(Self.T, Deinitable):
+        """Collects the remaining transformed rows into a `List`.
+
+        Returns:
+            A `List` containing every remaining transformed row.
+
+        Raises:
+            RowTransformError: If the transformation fails.
+        """
+        var result = List[Self.T]()
+        while self._advance():
+            result.append(self._current())
+        return result^
+
+    def collect(var self) raises ZouError -> List[Self.T] where conforms_to(Self.T, Deinitable):
+        """Collects the remaining transformed rows into a `List`.
+
+        Returns:
+            A `List` containing every remaining transformed row.
+
+        Raises:
+            RowTransformError: If the transformation fails.
+        """
+        var result = List[Self.T]()
+        while self._advance():
+            result.append(self._current())
+        return result^
+
+
+def __all_dtors_are_trivial[T: AnyType]() -> Bool:
+    comptime r = reflect[T]
+    comptime for i in range(r.field_count()):
+        comptime type = r.field_types()[i]
+        if not downcast[type, Deinitable].__unsafe_is_trivially_deinitable:
+            return False
+    return True
+
+
+struct TypedRows[T: MoveDestructible](FallibleIterator):
+    """An iterator that converts each row into the struct `T`, field by field.
+
+    Errors from converting a column are raised by `next()` and `collect()`. Because a `for` loop cannot
+    raise, it stops on the first error instead: loop over a named variable and call `raise_if_error()`
+    afterwards to check for one.
+
+    Parameters:
+        T: The target struct type to map each row to. Must be a struct type where each field implements FromSQL.
+    """
+
+    comptime Element = Self.T
+    """The type of elements produced by this iterator."""
+
+    var rows: Rows
+    """The underlying rows."""
+    var _current_row: Optional[Row]
+    """The row `_advance()` moved to."""
+    var error: Optional[ZouError]
+    """The error that ended a `for` loop over these rows, if any."""
+
+    def __init__(out self, var rows: Rows):
+        """Initializes a new TypedRows iterator.
+
+        Args:
+            rows: The underlying rows to convert.
+        """
+        self.rows = rows^
+        self._current_row = None
+        self.error = None
+
+    @staticmethod
+    def _transform(row: Row, out result: Self.T) raises ZouError:
+        """Transforms a Row into the target type T.
+
+        Args:
+            row: The Row to transform.
+
+        Returns:
+            The transformed value of type T.
+
+        Raises:
+            RowTransformError: If the transformation fails.
+            InvalidColumnIndexError: If the column index is out of bounds.
+            ColumnConversionError: If the column value cannot be converted to type `S`.
+        """
+        comptime if conforms_to(Self.T, Defaultable):
+            result = Self.T()
+        else:
+            # If we use mark_initialized with a struct that has something like a pointer
+            # field that doesn't become initialized it will cause a crash if parsing fails.
+            comptime assert __all_dtors_are_trivial[
+                Self.T
+            ](), "Cannot deserialize non-Defaultable struct containing fields with non-trivial destructors"
+            __mlir_op.`lit.ownership.mark_initialized`(__get_mvalue_as_litref(result))
+
+        comptime r = reflect[Self.T]
+        comptime assert r.is_struct(), "TypedRows can only transform to struct types."
+
+        comptime field_count = r.field_count()
+        comptime field_names = r.field_names()
+        comptime field_types = r.field_types()
+
+        var column_count = row.column_count()
+        if field_count != Int(column_count):
+            raise RowTransformError(
+                (
+                    t"Field count mismatch: struct '{r.name()}' has {Int(field_count)} fields, but query"
+                    t" returned {Int(column_count)} columns."
+                ),
+            )
+
+        comptime for i in range(field_count):
+            comptime field_name = field_names[i]
+            comptime field_type = field_types[i]
+            comptime assert conforms_to(
+                field_type, FromSQL
+            ), t"Field '{field_name}' of struct '{r.name()}' does not implement FromSQL."
+
+            ref field = __struct_field_ref(i, result)
+            comptime assert conforms_to(
+                type_of(field), MoveDestructible
+            ), t"Field '{field_name}' of struct '{r.name()}' does not conform to `Movable & Deinitable`."
+            field = row.get[type_of(field)](i)
+
+    def next(mut self) raises ZouError -> Optional[Self.T]:
+        """Returns the next converted row.
+
+        Returns:
+            The next row converted to `T`, or `None` once every row has been
+            returned.
+
+        Raises:
+            ZouError: If the row could not be converted to `T`.
+        """
+        if not self._advance():
+            return None
+        return self._current()
+
+    def _advance(mut self) raises ZouError -> Bool:
+        """Moves to the next row.
+
+        Returns:
+            True if there is a next row, False when done.
+        """
+        self._current_row = self.rows.next()
+        return Bool(self._current_row)
+
+    def _current(mut self) raises ZouError -> Self.T:
+        """Converts the row `_advance()` moved to.
+
+        Returns:
+            The converted row.
+
+        Raises:
+            RowTransformError: If the transformation fails.
+            InvalidColumnIndexError: If the column index is out of bounds.
+            ColumnConversionError: If the column value cannot be converted to type `S`.
+        """
+        return Self._transform(self._current_row.value())
+
+    def _set_error(mut self, var error: ZouError):
+        """Stores the error that ended a `for` loop.
+
+        Args:
+            error: The error raised by `next()`.
+        """
+        self.error = error^
+
+    def raise_if_error(self) raises ZouError:
+        """Re-raises the error that ended a `for` loop, if there was one.
+
+        Raises:
+            ZouError: The error that stopped iteration.
+        """
+        if self.error:
+            raise self.error.value().copy()
+
+    def reset(mut self):
+        """Starts again from the first row, without running the query again."""
+        self.rows.reset()
+        self.error = None
+
+    def __iter__(mut self) -> BorrowedIterator[Self, origin_of(self)]:
+        """Returns an iterator that borrows these rows.
+
+        Returns:
+            An iterator over the converted rows.
+        """
+        return BorrowedIterator(Pointer(to=self))
+
+    def __iter__(var self) -> OwnedIterator[Self]:
+        """Returns an iterator that takes ownership of these rows.
+
+        Returns:
+            An iterator over the converted rows.
+        """
+        return OwnedIterator(self^)
+
+    def collect(mut self) raises ZouError -> List[Self.T]:
+        """Collects the remaining converted rows into a `List`.
+
+        Returns:
+            A `List` containing every remaining converted row.
+
+        Raises:
+            RowTransformError: If the transformation fails.
+        """
+        var result = List[Self.T]()
+        while self._advance():
+            result.append(self._current())
+        return result^
+
+    def collect(var self) raises ZouError -> List[Self.T]:
+        """Collects the remaining converted rows into a `List`.
+
+        Returns:
+            A `List` containing every remaining converted row.
+
+        Raises:
+            RowTransformError: If the transformation fails.
+        """
+        var result = List[Self.T]()
+        while self._advance():
+            result.append(self._current())
+        return result^

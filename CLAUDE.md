@@ -1,0 +1,73 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## What this is
+
+`zou` is a Mojo wrapper around libpq, the Postgres C client library. Its public API deliberately mirrors `slight`, the author's SQLite wrapper, so users can port code. When adding something `slight` also has, match its names and signatures unless Postgres forces a difference, and record the difference in README's "Porting from slight" table.
+
+Planned work is in [FUTURE.md](FUTURE.md), one structured entry per feature. Start there when asked to plan or build one, and delete the entry when it ships.
+
+## Commands
+
+```bash
+pixi run tests                  # every test/test_*.mojo, in parallel, against a throwaway server
+pixi run all_tests              # tests + test_package + test_readme_examples + cabi_check
+pixi run test_package           # runs two test files against the precompiled package
+pixi run test_readme_examples   # compiles (does not run) the Mojo code blocks in README.md
+pixi run cabi_check             # checks the constants in zou/libpq/types.mojo against libpq-fe.h
+pixi run examples               # runs examples/*.mojo against a throwaway server
+pixi run postgres_shell         # a shell with PGHOST etc. pointing at a throwaway server
+pixi run format                 # mojo format zou + isort (lint env)
+pixi run lint_docs              # doc-string diagnostics
+pixi run -e lint check_imports  # unused imports
+```
+
+Arguments after `pixi run tests` go to the runner (`-h` lists them): files, directories or `file::test_name`, `-k TEXT`, `-x`, `-v`, `-j N`. To run one file directly, inside `postgres_shell`:
+
+```bash
+mojo -D ASSERT=all -I . -I test test/test_connection.mojo
+```
+
+`scripts/with_postgres.py` starts the throwaway server on a Unix socket in a temporary directory. `ZOU_TEST_DATABASE_URL` makes the tests use another server. Tests connect with `open_db()` from `test/db.mojo`, which puts `pg_temp` first in `search_path`: a plain `CREATE TABLE` makes a temporary table, so parallel files can't collide.
+
+Mojo only type-checks the body of a generic function when something instantiates it. A new generic method is unchecked until a test calls it.
+
+## Architecture
+
+```
+zou/libpq/types.mojo        opaque types and constants (checked by cabi_check)
+zou/libpq/handle.mojo       `libpq_handle`: dlopens libpq, holds every function pointer
+zou/libpq/api.mojo          `libpq()`: lazily-initialized process-global handle
+zou/libpq/{connection,exec,result}.mojo   one free function per C API; the only code that calls C
+        ↓
+zou/placeholder.mojo        `ParsedSql`: rewrites placeholders to $N, maps error offsets back
+zou/result.mojo             `RawResult`: owns a PGresult; decodes values by column OID
+zou/inner_connection.mojo   `InnerConnection`: owns the PGconn
+zou/raw_statement.mojo      `RawStatement`: SQL, parameters, and the server-side statement's name
+        ↓
+zou/{connection,statement,row,transaction}.mojo   public API
+```
+
+To add a libpq function: its field and loading in `handle.mojo`, a wrapper in the matching `zou/libpq/*.mojo`, then a safe method on `InnerConnection`, then the public method.
+
+### Design decisions
+
+- **Results are buffered.** `Row` shares ownership of the `RawResult`, so rows outlive the statement and connection and need no origin parameters.
+- **Values travel as text**, except `bytea` parameters, which are binary. Parameters are sent without a type, so the server infers it. Results are decoded by column OID (`DataType.from_oid`); a type without a case is text.
+- **One round trip for one-shot SQL.** `Connection.execute`, `one_row`, `maybe_one_row` and `one_column` use an unprepared statement (`PQexecParams`). `prepare` is `PQprepare` + `PQdescribePrepared`. This is why `execute` can refuse a row-returning prepared statement before running it, but a one-shot one only afterwards.
+- **Statements are closed with `PQclosePrepared`** (libpq 17), because `DEALLOCATE` fails inside an aborted transaction.
+- **Never let a commit fail silently.** `COMMIT` of an aborted transaction succeeds with the command tag `ROLLBACK`; zou turns that into `TransactionRolledBackError`. `BEGIN` inside a transaction is only a warning in Postgres; zou raises.
+- **A top-level savepoint owns a transaction**, as in SQLite. Postgres would reject it.
+- **SQL and text with NUL bytes are refused**: C would silently cut them short.
+- **COPY to or from the client is refused** until there is an API for it, and the connection is brought back to idle.
+
+### Resource ownership
+
+`InnerConnection` and `RawStatement` opt out of implicit destruction (`not Deinitable else "..."`), so the compiler forces an explicit `close()`/`finalize()`. Don't turn these into regular destructors.
+
+A type holding a raw C pointer derived from another Mojo value must carry that value's origin or shared ownership. Mojo destroys a value after its last visible use, not at the end of the scope.
+
+## Known, accepted limitations
+
+`Params`, `ToSQL`, `FromSQL` and `RowIndex` conformance is checked with comptime asserts in functions that take `AnyType`, not in their signatures. This matches `slight`, and waits on Mojo's extension system.

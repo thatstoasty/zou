@@ -1,1 +1,420 @@
-# mojo-postgres
+# zou
+
+`zou` is a Mojo wrapper around libpq, the PostgreSQL C client library, providing a safe and ergonomic interface to Postgres databases. Its API follows [`slight`](https://github.com/thatstoasty/slight), the SQLite equivalent, so code moves between the two with few changes: see [Porting from slight](#porting-from-slight).
+
+![Mojo Version](https://img.shields.io/badge/Mojo%F0%9F%94%A5-1.3.0-orange)
+![Build Status](https://github.com/thatstoasty/zou/actions/workflows/build.yml/badge.svg)
+![Test Status](https://github.com/thatstoasty/zou/actions/workflows/test.yml/badge.svg)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+
+## Features
+
+- **Prepared Statements**: Prepare SQL once, execute it many times, with an optional statement cache
+- **Parameter Binding**: Positional (`$1`, `?1`) and named (`:name`) parameters
+- **Type-Safe Queries**: Retrieve data with type-checked column access
+- **Row Mapping**: Transform rows into your own structs, with a function or by reflection
+- **Transactions**: Isolation levels, read-only and deferrable transactions
+- **Savepoints**: Nested savepoints for fine-grained rollback control
+- **Structured Errors**: SQLSTATE codes, constraint names, and the offset of a mistake in your SQL
+
+What is planned but not there yet, such as `COPY`, streaming results and `LISTEN`/`NOTIFY`, is in [FUTURE.md](FUTURE.md).
+
+## Adding the `zou` package to your project
+
+First, enable the `pixi-build` preview by adding this to the `workspace` section of your `pixi.toml` file.
+
+```toml
+preview = ["pixi-build"]
+```
+
+Then add the channels the package and its build backend come from:
+
+```bash
+pixi workspace channel add "https://prefix.dev/pixi-build-backends"
+pixi workspace channel add "https://forge.mojolang.org"
+pixi workspace channel add "https://conda.modular.com/max"
+pixi workspace channel add "https://conda.anaconda.org/conda-forge"
+```
+
+### Building it from source: Git
+
+```bash
+pixi add zou --git "https://github.com/thatstoasty/zou.git" --branch main
+```
+
+### Building it from source: Local
+
+```bash
+# Clone the repository to your local machine
+git clone https://github.com/thatstoasty/zou.git
+
+# Add the package to your project from the local path
+pixi add zou --path ./path/to/zou
+```
+
+## Configuring the libpq Path
+
+`zou` loads the libpq shared library at runtime. It needs version 17 or newer, which works with older servers too. The library is resolved in this order:
+
+1. **Compilation argument**: `mojo -D LIBPQ_PATH=/usr/lib/x86_64-linux-gnu/libpq.so.5 -I . my_app.mojo`
+2. **Environment variable**: `export LIBPQ_PATH=/opt/homebrew/opt/libpq/lib/libpq.dylib`
+3. **Default path**: `$CONDA_PREFIX/lib/libpq.dylib` or `.so`, which `pixi run` sets up for you
+
+## Quick Start
+
+The examples use temporary tables, so you can run them against any database.
+
+### Opening a Connection
+
+```mojo
+from zou import Connection
+
+def main() raises:
+    # Settings come from PGHOST, PGPORT, PGUSER, PGPASSWORD, PGDATABASE, ..., or libpq's defaults.
+    var db = Connection.open()
+
+    # Or give them as a URI, or as keywords and values.
+    var by_uri = Connection.open("postgresql://localhost:5432/postgres?connect_timeout=5")
+    var by_keyword = Connection.open("host=localhost dbname=postgres")
+```
+
+A connection closes itself after its last use; `db^.close()` closes it at a point you choose. To keep passwords out of your source, use `PGPASSWORD` or a [password file](https://www.postgresql.org/docs/current/libpq-pgpass.html).
+
+### Creating Tables and Inserting Data
+
+```mojo
+from zou import Connection
+
+def main() raises:
+    var db = Connection.open()
+
+    # Execute a single statement
+    _ = db.execute("""
+        CREATE TEMPORARY TABLE users (
+            id SERIAL PRIMARY KEY,
+            name TEXT NOT NULL,
+            email TEXT UNIQUE
+        )
+    """)
+
+    # Execute multiple statements at once. If one fails, none of them take effect.
+    db.execute_batch("""
+        INSERT INTO users (name, email) VALUES ('Alice', 'alice@example.com');
+        INSERT INTO users (name, email) VALUES ('Bob', 'bob@example.com');
+    """)
+```
+
+### Querying Data
+
+```mojo
+from zou import Connection
+
+def main() raises:
+    var db = Connection.open()
+    db.execute_batch("""
+        CREATE TEMPORARY TABLE users (id INTEGER PRIMARY KEY, name TEXT, age INTEGER);
+        INSERT INTO users VALUES (1, 'Alice', 30), (2, 'Bob', 25);
+    """)
+
+    var stmt = db.prepare("SELECT * FROM users ORDER BY id")
+    for row in stmt.query():
+        print("ID:", row.get[Int](0))
+        print("Name:", row.get[String]("name"))
+        print("Age:", row.get[Int](2))
+```
+
+`query()` fetches every row into memory. Rows stay valid for as long as you keep them, even after the statement or connection is gone, and you can run other statements while iterating.
+
+### Using Parameters
+
+```mojo
+from zou import Connection
+
+def main() raises:
+    var db = Connection.open()
+    db.execute_batch("CREATE TEMPORARY TABLE users (id SERIAL PRIMARY KEY, name TEXT, age INTEGER)")
+
+    # Positional parameters
+    _ = db.execute("INSERT INTO users (name) VALUES ($1)", ["Alice"])
+
+    # A tuple can mix types, and `None` is NULL
+    _ = db.execute("INSERT INTO users (name, age) VALUES ($1, $2)", ("Bob", 25))
+    _ = db.execute("INSERT INTO users (name, age) VALUES ($1, $2)", ("Carol", None))
+
+    # Named parameters with a dictionary
+    _ = db.execute("INSERT INTO users (name) VALUES (:name)", {":name": "Dave"})
+
+    # Get generated values with RETURNING
+    var id = db.one_column[Int]("INSERT INTO users (name) VALUES ($1) RETURNING id", ["Eve"])
+    print("Inserted user", id)
+```
+
+| Written | Meaning |
+|---|---|
+| `$1`, `$2` | Postgres's own placeholders |
+| `?1`, `?2` | The same, as in SQLite |
+| `:name` | A named parameter. The name includes the colon: `{":name": ...}` |
+
+A bare `?` is not a placeholder, because Postgres uses it as an operator (`jsonb ? 'key'`). Placeholders inside string literals, quoted identifiers and comments are left alone, and so are `::` casts and array slices.
+
+The server works out each parameter's type from its context. Where there is none, it assumes `text`; add a cast to choose another type: `SELECT $1::int`.
+
+### Transforming Rows
+
+```mojo
+from zou import Connection, Row
+
+@fieldwise_init
+struct User(Copyable, Defaultable, Writable):
+    var id: Int
+    var name: String
+
+    def __init__(out self):
+        self.id = 0
+        self.name = ""
+
+def main() raises:
+    var db = Connection.open()
+    db.execute_batch("""
+        CREATE TEMPORARY TABLE users (id INTEGER PRIMARY KEY, name TEXT);
+        INSERT INTO users VALUES (1, 'Alice'), (2, 'Bob');
+    """)
+
+    def to_user(row: Row) raises -> User:
+        return User(id=row.get[Int](0), name=row.get[String](1))
+
+    # Map rows to User structs with a function
+    var stmt = db.prepare("SELECT id, name FROM users ORDER BY id")
+    for user in stmt.query(to_user):
+        print(user)
+
+    # Or by reflection: columns are assigned to fields in order
+    for user in stmt.query[User]():
+        print(user)
+
+    # Collect them into a List
+    var users = stmt.query(to_user).collect()
+    print(len(users), "users")
+
+    # Get exactly one row: no rows or more than one raises a `QueryError`
+    print("Found:", db.one_row("SELECT id, name FROM users WHERE id = $1", to_user, [1]))
+
+    # Get a single column from a single row
+    print("Count:", db.one_column[Int]("SELECT count(*) FROM users"))
+
+    # Get a single row that may not exist, without raising
+    if not db.maybe_one_row("SELECT id, name FROM users WHERE id = $1", to_user, [99]):
+        print("No user with that id")
+```
+
+A `for` loop can't raise, so a loop over mapped rows ends early if a row can't be converted. Call `raise_if_error()` on the iterator afterwards to find out, or use `collect()`, which raises.
+
+Reflection needs either a `Defaultable` struct, or one whose fields are all trivially destructible.
+
+### Transactions
+
+```mojo
+from zou import Connection, IsolationLevel
+
+def main() raises:
+    var db = Connection.open()
+    db.execute_batch("CREATE TEMPORARY TABLE accounts (name TEXT, balance NUMERIC)")
+
+    with db.transaction() as tx:
+        _ = tx.execute("INSERT INTO accounts VALUES ($1, $2)", ("Alice", 1000))
+        _ = tx.execute("INSERT INTO accounts VALUES ($1, $2)", ("Bob", 500))
+        tx.commit()  # Without this, the transaction rolls back at the end of the block.
+
+    with db.transaction(IsolationLevel.serializable) as tx:
+        _ = tx.execute("UPDATE accounts SET balance = balance - 100 WHERE name = 'Alice'")
+        _ = tx.execute("UPDATE accounts SET balance = balance + 100 WHERE name = 'Bob'")
+        tx.commit()
+
+    with db.transaction(IsolationLevel.repeatable_read, read_only=True) as tx:
+        print("Total:", tx.one_column[Float64]("SELECT sum(balance) FROM accounts"))
+```
+
+`set_transaction_options()` changes the defaults for a connection. `Transaction` and `Savepoint` forward the common `Connection` methods; reach the others through `tx.conn[]`, for example `tx.conn[].prepare(...)`.
+
+After an error, Postgres refuses every further command in the transaction until it is rolled back. To carry on after an expected failure, run the risky part in a savepoint.
+
+### Savepoints
+
+```mojo
+from zou import Connection
+
+def main() raises:
+    var db = Connection.open()
+    db.execute_batch("CREATE TEMPORARY TABLE users (name TEXT UNIQUE)")
+
+    with db.transaction() as tx:
+        _ = tx.execute("INSERT INTO users VALUES ($1)", ["Alice"])
+
+        with tx.savepoint() as sp:
+            try:
+                _ = sp.execute("INSERT INTO users VALUES ($1)", ["Alice"])
+            except e:
+                print("skipped a duplicate:", e)
+                # Undoes the savepoint, which also makes the transaction usable again.
+                sp.rollback()
+            sp.commit()
+
+        _ = tx.execute("INSERT INTO users VALUES ($1)", ["Bob"])
+        tx.commit()
+```
+
+### Handling Errors
+
+Most methods raise `ZouError`, which groups errors by what failed. Each group is a smaller union you can match on by itself:
+
+| Case | Group | Covers |
+|---|---|---|
+| `postgres` | `PostgresError` | An error from the server or libpq, such as a violated constraint or a lost connection |
+| `prepare` | `PrepareError` | `postgres`, `sql_input` (with the offset), `multiple_statements`, `no_statement` |
+| `bind` | `BindError` | `parameter_count` (with `given` and `expected`), `index`, `to_sql` |
+| `column` | `ColumnError` | `invalid_index`, `invalid_name`, `conversion` |
+| `query` | `QueryError` | `no_rows`, `more_than_one_row`, `execute_returned_results` |
+| `transform` | `RowTransformError` | A row transform raised |
+| `transaction` | `TransactionError` | `transaction_closed`, `savepoint_closed`, `rolled_back` |
+| `from_sql` | `FromSQLError` | A value couldn't be converted to the requested type |
+
+`code()` returns the [SQLSTATE](https://www.postgresql.org/docs/current/errcodes-appendix.html) wherever it is nested, and `postgres_error()` the whole server error: its message, detail, hint, table, column and constraint.
+
+```mojo
+from zou import Connection, SqlState
+
+def main() raises:
+    var db = Connection.open()
+    db.execute_batch("CREATE TEMPORARY TABLE t (x INTEGER UNIQUE)")
+    _ = db.execute("INSERT INTO t VALUES ($1)", [1])
+
+    try:
+        _ = db.execute("INSERT INTO t VALUES ($1)", [1])
+    except e:
+        if e.code() == SqlState.UNIQUE_VIOLATION:
+            print("already inserted")
+
+    try:
+        _ = db.execute("SELCT 1")
+    except e:
+        # Match on the group, and on the case within it.
+        match e:
+            case .prepare(.sql_input(input)):
+                print("syntax error at byte", input.offset)
+            case .bind(_):
+                print("bad parameters")
+            case _:
+                print(e)
+```
+
+Committing a transaction in which a statement failed raises `rolled_back`, because Postgres rolls it back instead and reports success.
+
+### Cached Statements
+
+`prepare` costs two round trips to the server. `prepare_cached` keeps the prepared statement for the next call with the same SQL, in a least-recently-used cache on the connection:
+
+```mojo
+from zou import Connection
+
+def main() raises:
+    var db = Connection.open()
+    db.execute_batch("CREATE TEMPORARY TABLE t (value INTEGER)")
+    for i in range(100):
+        var stmt = db.prepare_cached("INSERT INTO t (value) VALUES ($1)")
+        _ = stmt.execute((i,))
+```
+
+The cache holds 16 statements by default; change that with `set_prepared_statement_cache_capacity` (0 disables caching) and empty it with `flush_prepared_statement_cache`. Call `stmt^.discard()` to close a cached statement instead of returning it to the cache. If a schema change makes Postgres reject a cached statement ("cached plan must not change result type"), it leaves the cache, so the next `prepare_cached` works.
+
+To run SQL just once, prefer `execute`, `one_row`, `maybe_one_row` and `one_column` on the connection. They take a single round trip.
+
+## Supported Types
+
+### Reading from SQL (FromSQL)
+
+| Postgres Type | Mojo Type |
+|---|---|
+| `smallint`, `integer`, `bigint`, `oid` | `Int`, `UInt`, and every fixed-size integer type. Raises if the value doesn't fit. |
+| `real`, `double precision` | `Float16`, `Float32`, `Float64` |
+| `numeric` | `Float64` etc. (rounded), `String` (exact), or an integer type if the value is a whole number |
+| `boolean` | `Bool` |
+| `bytea` | `List[Byte]` |
+| `text`, `varchar`, `char` | `String` |
+| Any other type (`uuid`, `date`, `timestamptz`, `jsonb`, arrays, ...) | `String`, as Postgres prints it |
+| A nullable column | `Optional[T]` |
+
+`Bool` also reads integers, as 0 for false and anything else for true. For other conversions, cast in the SQL: `SELECT id::text`.
+
+### Writing to SQL (ToSQL)
+
+| Mojo Type | Sent as |
+|---|---|
+| Integers, up to `Int128` and `UInt128` | Decimal text |
+| `Float16`, `Float32`, `Float64` | Text that reads back as the same value |
+| `Bool` | `true` or `false` |
+| `String`, `StringLiteral`, `StringSpan` | Text. Also works for `uuid`, `date`, `jsonb` and other types with a text form |
+| `List[Byte]`, `Span[Byte]` | `bytea` |
+| `None` | NULL |
+| `Optional[T]` | `T` or NULL |
+
+Your own types can be parameters too, by implementing `ToSQL` in an extension that returns a `Value`:
+
+```mojo
+from zou import Connection, ToSQL, Value
+from zou.types.to_sql import ToSQLOutput
+
+@fieldwise_init
+struct Point(Copyable):
+    var x: Float64
+    var y: Float64
+
+__extension Point(ToSQL):
+    def to_sql[ref_origin: ImmOrigin, //](ref[ref_origin] self) -> ToSQLOutput[ref_origin]:
+        return Value.text(String("(", self.x, ",", self.y, ")"))
+
+def main() raises:
+    var db = Connection.open()
+    print(db.one_column[Float64]("SELECT $1::point <-> '(0,0)'::point", (Point(3, 4),)))
+```
+
+### Parameter Binding (Params)
+
+| Mojo Type | Binding Style | Can mix types? |
+|---|---|---|
+| `Tuple` | Positional | Yes |
+| `List`, `Array` | Positional | No |
+| `Dict` with `String` keys | Named | No |
+| `Dict` with `Int` keys | By number, starting at 1 | No |
+
+## Porting from slight
+
+Change the imports from `slight` to `zou`, and `Connection.open_in_memory()` to `Connection.open(...)`. Then check these differences. Most come from Postgres itself.
+
+| | slight | zou |
+|---|---|---|
+| Bare `?`, `@name`, `$name` placeholders | Supported | Use `$1`, `?1` or `:name` |
+| Inserted row IDs | `last_insert_row_id()`, `stmt.insert()` | `one_column[Int64]("INSERT ... RETURNING id")` |
+| Transaction modes | `TransactionBehavior.immediate` etc. | `IsolationLevel`, `read_only`, `deferrable` |
+| An error inside a transaction | You can carry on | The transaction must be rolled back, or the savepoint around the failure |
+| `execute_batch` that fails halfway | Earlier statements stay | Everything in the batch is undone |
+| `execute` on SQL that returns rows | Raises before running it | The same for a prepared statement. `Connection.execute` raises afterwards, so the statement has taken effect |
+| Reading rows | Steps through them; a row is only valid until the next one | All fetched at once; rows stay valid |
+| `Row` in signatures | `Row[conn, stmt]` | `Row` |
+| Errors | `SlightError`, `SqliteResult`, `sqlite_error()` | `ZouError`, `SqlState`, `postgres_error()` |
+| `close()` | Returns a result code | Returns nothing |
+| Column types | A column can hold values of any type | Every value has the column's type |
+| Booleans | Stored as 0 and 1 | `boolean`, though `Bool` reads integers too |
+| Unquoted names | Keep their case | Become lowercase; reading columns by name ignores case in both |
+| 128-bit integers | 16-byte blobs | `numeric` |
+
+SQLite's own features (pragmas, custom functions, hooks, virtual tables, backups and so on) have no counterpart.
+
+## Development
+
+`pixi run all_tests` runs everything. The tests start a throwaway server in a temporary directory and never touch one you already run. To test against another server, set `ZOU_TEST_DATABASE_URL`.
+
+See `examples/` for longer programs; `pixi run examples` runs them against a throwaway server.
+
+## Attributions
+
+The API comes from [slight](https://github.com/thatstoasty/slight), and so from the [rusqlite](https://github.com/rusqlite/rusqlite) Rust crate.
