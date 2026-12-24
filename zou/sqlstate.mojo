@@ -5,7 +5,7 @@ struct SqlState(Equatable, ImplicitlyCopyable, TrivialRegisterPassable, Writable
     """A five-character SQLSTATE code, e.g. `23505` for a unique violation.
 
     The constants cover the codes programs most often react to. Any other code can be written as
-    `SqlState("55006")`; see [the full list](https://www.postgresql.org/docs/current/errcodes-appendix.html).
+    `SqlState("55000")`; see [the full list](https://www.postgresql.org/docs/current/errcodes-appendix.html).
     """
 
     var _packed: UInt64
@@ -81,6 +81,10 @@ struct SqlState(Equatable, ImplicitlyCopyable, TrivialRegisterPassable, Writable
     """`42P18`: indeterminate_datatype."""
     comptime TOO_MANY_CONNECTIONS = Self("53300")
     """`53300`: too_many_connections."""
+    comptime INVALID_PARAMETER_VALUE = Self("22023")
+    """`22023`: invalid_parameter_value."""
+    comptime OBJECT_IN_USE = Self("55006")
+    """`55006`: object_in_use. zou also uses it for a connection that is busy with a stream."""
     comptime LOCK_NOT_AVAILABLE = Self("55P03")
     """`55P03`: lock_not_available."""
     comptime QUERY_CANCELED = Self("57014")
@@ -196,6 +200,10 @@ struct SqlState(Equatable, ImplicitlyCopyable, TrivialRegisterPassable, Writable
             return StaticString("indeterminate_datatype")
         if self == Self.TOO_MANY_CONNECTIONS:
             return StaticString("too_many_connections")
+        if self == Self.INVALID_PARAMETER_VALUE:
+            return StaticString("invalid_parameter_value")
+        if self == Self.OBJECT_IN_USE:
+            return StaticString("object_in_use")
         if self == Self.LOCK_NOT_AVAILABLE:
             return StaticString("lock_not_available")
         if self == Self.QUERY_CANCELED:

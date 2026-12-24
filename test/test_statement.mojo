@@ -237,5 +237,19 @@ def test_repr_shows_original_sql() raises:
     assert_equal(stmt.__repr__(), "Statement(SELECT :a::int)")
 
 
+def test_query_with_capturing_transform() raises:
+    var db = open_db()
+    var stmt = db.prepare("SELECT 1 UNION ALL SELECT 2")
+    var offset = 10
+
+    def add(row: Row) raises {var offset} -> Int:
+        return row.get[Int](0) + offset
+
+    var total = 0
+    for value in stmt.query(transform=add):
+        total += value
+    assert_equal(total, 23)
+
+
 def main() raises:
     run_suite(TestSuite.discover_tests[__functions_in_module()]())

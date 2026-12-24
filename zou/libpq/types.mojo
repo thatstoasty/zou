@@ -54,6 +54,8 @@ comptime PGRES_FATAL_ERROR: c_int = 7
 """Result status: the command failed."""
 comptime PGRES_COPY_BOTH: c_int = 8
 """Result status: a COPY in both directions started (replication only)."""
+comptime PGRES_TUPLES_CHUNK: c_int = 12
+"""Result status: some of a command's rows, with more results to follow."""
 
 comptime PQTRANS_IDLE: c_int = 0
 """Transaction status: idle, outside a transaction block."""
@@ -78,6 +80,8 @@ comptime PG_DIAG_MESSAGE_DETAIL: c_int = 68  # 'D'
 """Error field: more detail about the problem."""
 comptime PG_DIAG_MESSAGE_HINT: c_int = 72  # 'H'
 """Error field: a suggestion about what to do."""
+comptime PG_DIAG_CONTEXT: c_int = 87  # 'W'
+"""Error field: what the server was doing, e.g. a PL/pgSQL call stack or a line of COPY data."""
 comptime PG_DIAG_STATEMENT_POSITION: c_int = 80  # 'P'
 """Error field: where in the statement the error is, as a 1-based character position."""
 comptime PG_DIAG_SCHEMA_NAME: c_int = 115  # 's'

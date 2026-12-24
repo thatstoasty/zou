@@ -1,9 +1,10 @@
 """Transactions and savepoints."""
 from zou.connection import Connection
 from zou.error import PostgresError, ZouError
-from zou.row import RowTransformFn
+from zou.row import MappedRows, RowTransformFn, TypedRows
 from zou.sqlstate import SqlState
-from zou.util import quote_identifier
+from zou.stream import DEFAULT_CHUNK_SIZE, RowStream
+from zou.util import MoveDestructible, quote_identifier
 
 
 enum IsolationLevel(Equatable, ImplicitlyCopyable, Writable):
@@ -181,6 +182,7 @@ struct Transaction[conn_origin: MutOrigin](Movable):
         self.delete_behavior = delete_behavior
         # Nothing to clean up if beginning fails.
         self.finished = True
+        conn[].db.check_idle()
         # The server only warns about this, and committing the inner transaction would commit the outer one.
         if not conn[].is_autocommit():
             raise PostgresError("there is already a transaction in progress", SqlState.ACTIVE_SQL_TRANSACTION)
@@ -339,6 +341,99 @@ struct Transaction[conn_origin: MutOrigin](Movable):
         """
         return self.conn[].one_column[T](sql^, params)
 
+    def stream[
+        P: AnyType, //
+    ](mut self, var sql: String, params: P = (), *, chunk_size: Int = DEFAULT_CHUNK_SIZE) raises ZouError -> RowStream[
+        origin_of(self, self.conn[])
+    ]:
+        """Runs a query and returns its rows while the server is still sending them.
+
+        The underlying connection is busy until the last row has been read. See `Connection.stream`.
+
+        Parameters:
+            P: The type of the parameters to bind. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+
+        Args:
+            sql: The SQL query to execute.
+            params: Parameters to bind to the statement. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+            chunk_size: How many rows to hold in memory at a time. At least 1.
+
+        Returns:
+            The rows.
+
+        Raises:
+            PostgresError: If the server reports an error before the first rows, or the connection is busy with
+                another stream. Later errors are raised while reading.
+            InvalidParameterCountError: If the number of parameters given doesn't match the statement.
+        """
+        return self.conn[]._stream(sql^, params, chunk_size)._rebind_origin[origin_of(self, self.conn[])]()
+
+    def stream[
+        T: Movable,
+        F: RowTransformFn[T],
+        P: AnyType,
+        //,
+    ](
+        mut self, var sql: String, var transform: F, params: P = (), *, chunk_size: Int = DEFAULT_CHUNK_SIZE
+    ) raises ZouError -> MappedRows[T, F, RowStream[origin_of(self, self.conn[])]]:
+        """Runs a query and transforms its rows while the server is still sending them.
+
+        The underlying connection is busy until the last row has been read. See `Connection.stream`.
+
+        Parameters:
+            T: The type that each row will be transformed into.
+            F: The type of the transform function.
+            P: The type of the parameters to bind. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+
+        Args:
+            sql: The SQL query to execute.
+            transform: A function that takes a `Row` and returns a `T`. Pass a closure with captures by name,
+                as `transform=f`: otherwise the compiler takes it for `params`.
+            params: Parameters to bind to the statement. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+            chunk_size: How many rows to hold in memory at a time. At least 1.
+
+        Returns:
+            An iterator that yields transformed rows.
+
+        Raises:
+            PostgresError: If the server reports an error before the first rows, or the connection is busy with
+                another stream. Later errors are raised while reading.
+            InvalidParameterCountError: If the number of parameters given doesn't match the statement.
+        """
+        return (
+            self.conn[]._stream(sql^, params, chunk_size)._rebind_origin[origin_of(self, self.conn[])]().map(transform^)
+        )
+
+    def stream[
+        P: AnyType,
+        //,
+        T: MoveDestructible,
+    ](mut self, var sql: String, params: P = (), *, chunk_size: Int = DEFAULT_CHUNK_SIZE) raises ZouError -> TypedRows[
+        T, RowStream[origin_of(self, self.conn[])]
+    ]:
+        """Runs a query and converts its rows into the struct `T` while the server is still sending them.
+
+        The underlying connection is busy until the last row has been read. See `Connection.stream`.
+
+        Parameters:
+            P: The type of the parameters to bind. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+            T: The type that each row will be transformed into.
+
+        Args:
+            sql: The SQL query to execute.
+            params: Parameters to bind to the statement. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+            chunk_size: How many rows to hold in memory at a time. At least 1.
+
+        Returns:
+            An iterator that yields converted rows.
+
+        Raises:
+            PostgresError: If the server reports an error before the first rows, or the connection is busy with
+                another stream. Later errors are raised while reading.
+            InvalidParameterCountError: If the number of parameters given doesn't match the statement.
+        """
+        return self.conn[]._stream(sql^, params, chunk_size)._rebind_origin[origin_of(self, self.conn[])]().as_type[T]()
+
     def changes(self) -> Int64:
         """Returns the number of rows changed, inserted, or deleted by the most
         recent SQL statement on the underlying connection.
@@ -398,6 +493,10 @@ struct Transaction[conn_origin: MutOrigin](Movable):
 
         if self.conn[].is_autocommit():
             return
+
+        if self.delete_behavior == DeleteBehavior.COMMIT or self.delete_behavior == DeleteBehavior.ROLLBACK:
+            # Refusing to end the transaction because of a stream would leave it open without anyone knowing.
+            self.conn[].db.interrupt()
 
         if self.delete_behavior == DeleteBehavior.COMMIT:
             try:
@@ -483,6 +582,8 @@ struct Savepoint[conn_origin: MutOrigin](Movable):
         self.delete_behavior = delete_behavior
         # Nothing to clean up if creating it fails.
         self.committed = True
+        self._owns_transaction = False
+        conn[].db.check_idle()
         self._owns_transaction = conn[].is_autocommit()
         if self._owns_transaction:
             conn[].execute_batch("BEGIN; SAVEPOINT ", quote_identifier(name))
@@ -641,6 +742,99 @@ struct Savepoint[conn_origin: MutOrigin](Movable):
         """
         return self.conn[].one_column[T](sql^, params)
 
+    def stream[
+        P: AnyType, //
+    ](mut self, var sql: String, params: P = (), *, chunk_size: Int = DEFAULT_CHUNK_SIZE) raises ZouError -> RowStream[
+        origin_of(self, self.conn[])
+    ]:
+        """Runs a query and returns its rows while the server is still sending them.
+
+        The underlying connection is busy until the last row has been read. See `Connection.stream`.
+
+        Parameters:
+            P: The type of the parameters to bind. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+
+        Args:
+            sql: The SQL query to execute.
+            params: Parameters to bind to the statement. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+            chunk_size: How many rows to hold in memory at a time. At least 1.
+
+        Returns:
+            The rows.
+
+        Raises:
+            PostgresError: If the server reports an error before the first rows, or the connection is busy with
+                another stream. Later errors are raised while reading.
+            InvalidParameterCountError: If the number of parameters given doesn't match the statement.
+        """
+        return self.conn[]._stream(sql^, params, chunk_size)._rebind_origin[origin_of(self, self.conn[])]()
+
+    def stream[
+        T: Movable,
+        F: RowTransformFn[T],
+        P: AnyType,
+        //,
+    ](
+        mut self, var sql: String, var transform: F, params: P = (), *, chunk_size: Int = DEFAULT_CHUNK_SIZE
+    ) raises ZouError -> MappedRows[T, F, RowStream[origin_of(self, self.conn[])]]:
+        """Runs a query and transforms its rows while the server is still sending them.
+
+        The underlying connection is busy until the last row has been read. See `Connection.stream`.
+
+        Parameters:
+            T: The type that each row will be transformed into.
+            F: The type of the transform function.
+            P: The type of the parameters to bind. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+
+        Args:
+            sql: The SQL query to execute.
+            transform: A function that takes a `Row` and returns a `T`. Pass a closure with captures by name,
+                as `transform=f`: otherwise the compiler takes it for `params`.
+            params: Parameters to bind to the statement. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+            chunk_size: How many rows to hold in memory at a time. At least 1.
+
+        Returns:
+            An iterator that yields transformed rows.
+
+        Raises:
+            PostgresError: If the server reports an error before the first rows, or the connection is busy with
+                another stream. Later errors are raised while reading.
+            InvalidParameterCountError: If the number of parameters given doesn't match the statement.
+        """
+        return (
+            self.conn[]._stream(sql^, params, chunk_size)._rebind_origin[origin_of(self, self.conn[])]().map(transform^)
+        )
+
+    def stream[
+        P: AnyType,
+        //,
+        T: MoveDestructible,
+    ](mut self, var sql: String, params: P = (), *, chunk_size: Int = DEFAULT_CHUNK_SIZE) raises ZouError -> TypedRows[
+        T, RowStream[origin_of(self, self.conn[])]
+    ]:
+        """Runs a query and converts its rows into the struct `T` while the server is still sending them.
+
+        The underlying connection is busy until the last row has been read. See `Connection.stream`.
+
+        Parameters:
+            P: The type of the parameters to bind. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+            T: The type that each row will be transformed into.
+
+        Args:
+            sql: The SQL query to execute.
+            params: Parameters to bind to the statement. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+            chunk_size: How many rows to hold in memory at a time. At least 1.
+
+        Returns:
+            An iterator that yields converted rows.
+
+        Raises:
+            PostgresError: If the server reports an error before the first rows, or the connection is busy with
+                another stream. Later errors are raised while reading.
+            InvalidParameterCountError: If the number of parameters given doesn't match the statement.
+        """
+        return self.conn[]._stream(sql^, params, chunk_size)._rebind_origin[origin_of(self, self.conn[])]().as_type[T]()
+
     def changes(self) -> Int64:
         """Returns the number of rows changed, inserted, or deleted by the most
         recent SQL statement on the underlying connection.
@@ -689,6 +883,10 @@ struct Savepoint[conn_origin: MutOrigin](Movable):
         """
         if self.committed:
             return
+
+        if self.delete_behavior == DeleteBehavior.COMMIT or self.delete_behavior == DeleteBehavior.ROLLBACK:
+            # As for a transaction.
+            self.conn[].db.interrupt()
 
         if self.delete_behavior == DeleteBehavior.COMMIT:
             try:

@@ -2,7 +2,18 @@
 from std.ffi import c_char, c_int
 from zou.error import PostgresError
 from zou.libpq.connection import PQconnectdbParams, PQdb, PQfinish, PQserverVersion, PQstatus, PQtransactionStatus
-from zou.libpq.exec import PQclosePrepared, PQdescribePrepared, PQexec, PQexecParams, PQexecPrepared, PQprepare
+from zou.libpq.exec import (
+    PQclosePrepared,
+    PQdescribePrepared,
+    PQexec,
+    PQexecParams,
+    PQexecPrepared,
+    PQgetResult,
+    PQprepare,
+    PQsendQueryParams,
+    PQsendQueryPrepared,
+    PQsetChunkedRowsMode,
+)
 from zou.libpq.result import PQclear, PQresultStatus
 from zou.libpq.types import (
     CONNECTION_OK,
@@ -11,7 +22,9 @@ from zou.libpq.types import (
     PGRES_COPY_IN,
     PGRES_COPY_OUT,
     PGRES_EMPTY_QUERY,
+    PGRES_TUPLES_CHUNK,
     PGRES_TUPLES_OK,
+    PQTRANS_ACTIVE,
     ImmExternalPointer,
     MutExternalPointer,
     Oid,
@@ -87,6 +100,10 @@ struct InnerConnection(not Deinitable else "InnerConnection must be explicitly d
     """The libpq connection."""
     var _statement_counter: Int
     """How many prepared statements have been created. Used to name them."""
+    var _pending_close: List[String]
+    """Names of prepared statements that were dropped while the connection was busy, to be closed afterwards."""
+    var interruptions: Int
+    """How often `interrupt()` has cut a command short. A stream compares it to notice that its rows are gone."""
 
     def __init__(out self, var conninfo: String) raises PostgresError:
         """Connects to a server.
@@ -117,6 +134,8 @@ struct InnerConnection(not Deinitable else "InnerConnection must be explicitly d
             raise error^
         self._ptr = ptr
         self._statement_counter = 0
+        self._pending_close = List[String]()
+        self.interruptions = 0
 
     def close(deinit self):
         """Closes the connection."""
@@ -129,6 +148,29 @@ struct InnerConnection(not Deinitable else "InnerConnection must be explicitly d
             A `PQTRANS_*` code.
         """
         return PQtransactionStatus(self._ptr)
+
+    def is_busy(self) -> Bool:
+        """Returns whether the results of a command have not all been read yet.
+
+        Returns:
+            True while a stream is open.
+        """
+        return self.transaction_status() == PQTRANS_ACTIVE
+
+    def check_idle(self) raises PostgresError:
+        """Must be called before sending anything: libpq would silently throw away the rows still to be read.
+
+        Raises:
+            PostgresError: If the connection is busy.
+        """
+        if self.is_busy():
+            raise PostgresError(
+                (
+                    "the connection is busy: a stream on it has not been read to its end. Finish it first, or use"
+                    " another connection"
+                ),
+                SqlState.OBJECT_IN_USE,
+            )
 
     def server_version(self) -> Int:
         """Returns the server's version.
@@ -167,6 +209,7 @@ struct InnerConnection(not Deinitable else "InnerConnection must be explicitly d
         Raises:
             PostgresError: If a statement fails.
         """
+        self.check_idle()
         _check_no_nul(sql)
         return self._result(PQexec(self._ptr, sql.as_c_string_span().ptr()))
 
@@ -183,6 +226,7 @@ struct InnerConnection(not Deinitable else "InnerConnection must be explicitly d
         Raises:
             PostgresError: If the statement fails.
         """
+        self.check_idle()
         _check_no_nul(sql)
         var arrays = _ParameterArrays(parameters)
         return self._result(
@@ -211,6 +255,7 @@ struct InnerConnection(not Deinitable else "InnerConnection must be explicitly d
         Raises:
             PostgresError: If the SQL is rejected.
         """
+        self.check_idle()
         _check_no_nul(sql)
         _ = self._result(
             PQprepare(
@@ -236,6 +281,7 @@ struct InnerConnection(not Deinitable else "InnerConnection must be explicitly d
         Raises:
             PostgresError: If the statement fails.
         """
+        self.check_idle()
         var arrays = _ParameterArrays(parameters)
         return self._result(
             PQexecPrepared(
@@ -248,6 +294,128 @@ struct InnerConnection(not Deinitable else "InnerConnection must be explicitly d
                 _TEXT_FORMAT,
             )
         )
+
+    def close_prepared(mut self, var name: String) raises PostgresError:
+        """Closes a prepared statement on the server, or arranges for it if the connection is busy.
+
+        Args:
+            name: The statement's name.
+
+        Raises:
+            PostgresError: If the server can't be reached.
+        """
+        if self.is_busy():
+            # Closing it now would discard the rows still to be read.
+            self._pending_close.append(name^)
+            return
+        _ = self._result(PQclosePrepared(self._ptr, name.as_c_string_span().ptr()))
+
+    def send_params(mut self, var sql: String, parameters: List[Parameter], chunk_size: Int) raises PostgresError:
+        """Sends a single statement without preparing it first. Read its results with `next_result()`.
+
+        Args:
+            sql: The SQL, with `$N` placeholders.
+            parameters: The parameters.
+            chunk_size: The maximum number of rows per result.
+
+        Raises:
+            PostgresError: If the statement can't be sent.
+        """
+        self.check_idle()
+        _check_no_nul(sql)
+        var arrays = _ParameterArrays(parameters)
+        var sent = PQsendQueryParams(
+            self._ptr,
+            sql.as_c_string_span().ptr(),
+            c_int(len(parameters)),
+            Optional[ImmExternalPointer[Oid]](None),
+            arrays.values.unsafe_ptr(),
+            arrays.lengths.unsafe_ptr(),
+            arrays.formats.unsafe_ptr(),
+            _TEXT_FORMAT,
+        )
+        self._start_chunks(sent, chunk_size)
+
+    def send_prepared(mut self, var name: String, parameters: List[Parameter], chunk_size: Int) raises PostgresError:
+        """Runs a prepared statement without waiting for its result. Read its results with `next_result()`.
+
+        Args:
+            name: The statement's name.
+            parameters: The parameters.
+            chunk_size: The maximum number of rows per result.
+
+        Raises:
+            PostgresError: If the statement can't be sent.
+        """
+        self.check_idle()
+        var arrays = _ParameterArrays(parameters)
+        var sent = PQsendQueryPrepared(
+            self._ptr,
+            name.as_c_string_span().ptr(),
+            c_int(len(parameters)),
+            arrays.values.unsafe_ptr(),
+            arrays.lengths.unsafe_ptr(),
+            arrays.formats.unsafe_ptr(),
+            _TEXT_FORMAT,
+        )
+        self._start_chunks(sent, chunk_size)
+
+    def _start_chunks(self, sent: c_int, chunk_size: Int) raises PostgresError:
+        if sent == 0:
+            raise PostgresError.from_connection(self._ptr)
+        # If this failed, all rows would arrive as one result, which is read correctly too.
+        _ = PQsetChunkedRowsMode(self._ptr, c_int(min(chunk_size, Int(c_int.max))))
+
+    def next_result(mut self) raises PostgresError -> Optional[RawResult]:
+        """Waits for the next result of a command that was sent.
+
+        Returns:
+            The result, or None once the command is done and the connection is idle again.
+
+        Raises:
+            PostgresError: If the command failed. The connection is idle again.
+        """
+        var maybe = PQgetResult(self._ptr)
+        if not maybe:
+            self._close_pending()
+            return None
+        try:
+            return self._result(maybe)
+        except e:
+            self.discard_results()
+            raise e^
+
+    def end_results(mut self) raises PostgresError:
+        """Reads and discards the remaining results of a command that was sent, leaving the connection idle.
+
+        Raises:
+            PostgresError: If the command failed.
+        """
+        while self.next_result():
+            pass
+
+    def discard_results(mut self):
+        """Like `end_results()`, but ignores errors."""
+        while case .some(ptr) = PQgetResult(self._ptr):
+            PQclear(ptr)
+        self._close_pending()
+
+    def interrupt(mut self):
+        """Makes a busy connection usable for ending its transaction, at the expense of the stream being read.
+
+        The stream raises an error when it is read further.
+        """
+        if self.is_busy():
+            self.discard_results()
+            self.interruptions += 1
+
+    def _close_pending(mut self):
+        """Closes the statements that were dropped while the connection was busy."""
+        while len(self._pending_close) > 0:
+            try:
+                self.close_prepared(self._pending_close.pop())
+            except:
+                pass  # The connection is gone, and the statements with it.
 
     def _result(self, maybe: Optional[MutExternalPointer[PGresult]]) raises PostgresError -> RawResult:
         """Takes ownership of what a command returned.
@@ -264,7 +432,12 @@ struct InnerConnection(not Deinitable else "InnerConnection must be explicitly d
         guard case .some(ptr) = maybe else:
             raise PostgresError.from_connection(self._ptr)
         var status = PQresultStatus(ptr)
-        if status == PGRES_COMMAND_OK or status == PGRES_TUPLES_OK or status == PGRES_EMPTY_QUERY:
+        if (
+            status == PGRES_COMMAND_OK
+            or status == PGRES_TUPLES_OK
+            or status == PGRES_TUPLES_CHUNK
+            or status == PGRES_EMPTY_QUERY
+        ):
             return RawResult(ptr)
         if status == PGRES_COPY_IN or status == PGRES_COPY_OUT or status == PGRES_COPY_BOTH:
             PQclear(ptr)
@@ -278,25 +451,6 @@ struct InnerConnection(not Deinitable else "InnerConnection must be explicitly d
         var error = PostgresError.from_result(ptr)
         PQclear(ptr)
         raise error^
-
-
-def _close_prepared(conn: MutExternalPointer[PGconn], var name: String) raises PostgresError:
-    """Closes a prepared statement on the server.
-
-    Args:
-        conn: The connection.
-        name: The statement's name.
-
-    Raises:
-        PostgresError: If the server can't be reached.
-    """
-    guard case .some(ptr) = PQclosePrepared(conn, name.as_c_string_span().ptr()) else:
-        raise PostgresError.from_connection(conn)
-    if PQresultStatus(ptr) != PGRES_COMMAND_OK:
-        var error = PostgresError.from_result(ptr)
-        PQclear(ptr)
-        raise error^
-    PQclear(ptr)
 
 
 def _check_no_nul(sql: String) raises PostgresError:

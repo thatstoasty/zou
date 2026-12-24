@@ -26,6 +26,7 @@ from zou.row import (
     _eq_ignore_ascii_case,
 )
 from zou.sqlstate import SqlState
+from zou.stream import DEFAULT_CHUNK_SIZE, RowStream
 from zou.types.from_sql import FromSQL
 from zou.types.to_sql import ToSQL, ToSQLError
 from zou.util import MoveDestructible
@@ -78,10 +79,10 @@ struct Statement[conn: MutOrigin](Movable):
         if self.cache_key:
             # The statement holds a mutable borrow of the connection for its whole lifetime,
             # so writing to the connection's cache through it does not alias any other access.
-            self.connection[].cache.put(self.cache_key.take(), self.stmt^)
+            self.connection[].cache.put(self.cache_key.take(), self.stmt^, self.connection[].db)
             return
         try:
-            self.stmt^.finalize()
+            self.stmt^.finalize(self.connection[].db)
         except:
             pass
 
@@ -93,7 +94,7 @@ struct Statement[conn: MutOrigin](Movable):
         statement it is the same as dropping it.
         """
         try:
-            self.stmt^.finalize()
+            self.stmt^.finalize(self.connection[].db)
         except:
             pass
 
@@ -103,7 +104,7 @@ struct Statement[conn: MutOrigin](Movable):
         Raises:
             PostgresError: If the server can't be reached.
         """
-        self.stmt^.finalize()
+        self.stmt^.finalize(self.connection[].db)
 
     def __repr__(self) -> String:
         """Returns a string representation of the statement for debugging purposes.
@@ -135,18 +136,22 @@ struct Statement[conn: MutOrigin](Movable):
                 return self.connection[].db.exec_prepared(self.stmt.name.copy(), self.stmt.parameters)
             return self.connection[].db.exec_params(self.stmt.parsed.sql.copy(), self.stmt.parameters)
         except e:
-            # After a schema change ("cached plan must not change result type") or `DEALLOCATE ALL` the statement
-            # is of no more use. Don't put it back in the cache, so that preparing it again helps.
-            if e.code:
-                var code = e.code.value()
-                if code == SqlState.FEATURE_NOT_SUPPORTED or code == SqlState.INVALID_SQL_STATEMENT_NAME:
-                    self.cache_key = None
+            self._forget_if_stale(e.code)
             raise _statement_error(e^, self.stmt.parsed)
+
+    def _forget_if_stale(mut self, code: Optional[SqlState]):
+        """Keeps the statement out of the cache if running it failed because it is of no more use.
+
+        That happens after a schema change ("cached plan must not change result type") and `DEALLOCATE ALL`.
+        Preparing the statement again then helps.
+        """
+        if code and code.value() in (SqlState.FEATURE_NOT_SUPPORTED, SqlState.INVALID_SQL_STATEMENT_NAME):
+            self.cache_key = None
 
     def _bind[P: AnyType](mut self, params: P) raises BindError:
         comptime assert conforms_to(P, Params), (
             t"`params` must conform to the `Params` trait. {reflect[P].name()} does not implement `Params`. Try a tuple"
-            t" or a list of parameters."
+            t" or a list of parameters. If it is a closure that transforms rows, pass it by name: `transform=f`."
         )
         params.bind(self)
 
@@ -398,7 +403,8 @@ struct Statement[conn: MutOrigin](Movable):
             P: The type of the parameters to bind. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
 
         Args:
-            transform: A function (or capturing closure) that takes a `Row` and returns a `T`.
+            transform: A function that takes a `Row` and returns a `T`. Pass a closure with captures by name,
+                as `transform=f`: otherwise the compiler takes it for `params`.
             params: Parameters to bind to the statement. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
 
         Returns:
@@ -408,7 +414,8 @@ struct Statement[conn: MutOrigin](Movable):
             PostgresError: If the server reports an error.
             InvalidParameterCountError: If the number of parameters given doesn't match the statement.
         """
-        return self.query(params).map(transform^)
+        self._bind(params)
+        return Rows(self._run()).map(transform^)
 
     def query[
         P: AnyType,
@@ -434,7 +441,137 @@ struct Statement[conn: MutOrigin](Movable):
             PostgresError: If the server reports an error.
             InvalidParameterCountError: If the number of parameters given doesn't match the statement.
         """
-        return TypedRows[T](self.query(params))
+        self._bind(params)
+        return TypedRows[T](Rows(self._run()))
+
+    def _stream(mut self, chunk_size: Int) raises ZouError -> RowStream[origin_of(self, self.connection[])]:
+        """Runs the statement with the parameters bound to it, without waiting for all of its rows.
+
+        Args:
+            chunk_size: How many rows to hold in memory at a time.
+
+        Returns:
+            The rows.
+
+        Raises:
+            ZouError: If the server reports an error before the first rows.
+        """
+        if chunk_size < 1:
+            raise PostgresError(
+                String(t"chunk_size must be at least 1, not {chunk_size}"), SqlState.INVALID_PARAMETER_VALUE
+            )
+        try:
+            if self.stmt.name:
+                self.connection[].db.send_prepared(self.stmt.name.copy(), self.stmt.parameters, chunk_size)
+            else:
+                self.connection[].db.send_params(self.stmt.parsed.sql.copy(), self.stmt.parameters, chunk_size)
+        except e:
+            raise _statement_error(e^, self.stmt.parsed)
+        # The statement outlives its stream, and the connection outlives the statement.
+        var stream = RowStream(
+            self.connection.unsafe_origin_cast[origin_of(self, self.connection[])](), self.stmt.parsed.copy()
+        )
+        try:
+            # Wait for the first rows, so that a mistake in the SQL is raised here.
+            stream._fetch()
+        except e:
+            self._forget_if_stale(e.code())
+            raise e^
+        return stream^
+
+    def stream[
+        P: AnyType, //
+    ](mut self, params: P = (), *, chunk_size: Int = DEFAULT_CHUNK_SIZE) raises ZouError -> RowStream[
+        origin_of(self, self.connection[])
+    ]:
+        """Runs a query and returns its rows while the server is still sending them.
+
+        Unlike `query()`, this holds `chunk_size` rows in memory rather than all of them. The connection is busy
+        until the last row has been read. See `RowStream`, also for why to use a `with` block.
+
+        Parameters:
+            P: The type of the parameters to bind. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+
+        Args:
+            params: Parameters to bind to the statement. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+            chunk_size: How many rows to hold in memory at a time. At least 1.
+
+        Returns:
+            The rows.
+
+        Raises:
+            PostgresError: If the server reports an error before the first rows, or the connection is busy with
+                another stream. Later errors are raised while reading.
+            InvalidParameterCountError: If the number of parameters given doesn't match the statement.
+        """
+        self._bind(params)
+        return self._stream(chunk_size)
+
+    def stream[
+        T: Movable,
+        F: RowTransformFn[T],
+        P: AnyType,
+        //,
+    ](
+        mut self, var transform: F, params: P = (), *, chunk_size: Int = DEFAULT_CHUNK_SIZE
+    ) raises ZouError -> MappedRows[T, F, RowStream[origin_of(self, self.connection[])]]:
+        """Runs a query and transforms its rows while the server is still sending them.
+
+        Unlike `query()`, this holds `chunk_size` rows in memory rather than all of them. The connection is busy
+        until the last row has been read. See `RowStream`, also for why to use a `with` block.
+
+        Parameters:
+            T: The type that each row will be transformed into.
+            F: The type of the transform function.
+            P: The type of the parameters to bind. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+
+        Args:
+            transform: A function that takes a `Row` and returns a `T`. Pass a closure with captures by name,
+                as `transform=f`: otherwise the compiler takes it for `params`.
+            params: Parameters to bind to the statement. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+            chunk_size: How many rows to hold in memory at a time. At least 1.
+
+        Returns:
+            An iterator that yields transformed rows.
+
+        Raises:
+            PostgresError: If the server reports an error before the first rows, or the connection is busy with
+                another stream. Later errors are raised while reading.
+            InvalidParameterCountError: If the number of parameters given doesn't match the statement.
+        """
+        self._bind(params)
+        return self._stream(chunk_size).map(transform^)
+
+    def stream[
+        P: AnyType,
+        //,
+        T: MoveDestructible,
+    ](mut self, params: P = (), *, chunk_size: Int = DEFAULT_CHUNK_SIZE) raises ZouError -> TypedRows[
+        T, RowStream[origin_of(self, self.connection[])]
+    ]:
+        """Runs a query and converts its rows into the struct `T` while the server is still sending them.
+
+        Unlike `query()`, this holds `chunk_size` rows in memory rather than all of them. The connection is busy
+        until the last row has been read. See `RowStream`, also for why to use a `with` block.
+
+        Parameters:
+            P: The type of the parameters to bind. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+            T: The type that each row will be transformed into.
+
+        Args:
+            params: Parameters to bind to the statement. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+            chunk_size: How many rows to hold in memory at a time. At least 1.
+
+        Returns:
+            An iterator that yields converted rows.
+
+        Raises:
+            PostgresError: If the server reports an error before the first rows, or the connection is busy with
+                another stream. Later errors are raised while reading.
+            InvalidParameterCountError: If the number of parameters given doesn't match the statement.
+        """
+        self._bind(params)
+        return self._stream(chunk_size).as_type[T]()
 
     def exists[P: AnyType](mut self, params: P = ()) raises ZouError -> Bool:
         """Checks if the query returns at least one row.
@@ -456,7 +593,8 @@ struct Statement[conn: MutOrigin](Movable):
             PostgresError: If the server reports an error.
             InvalidParameterCountError: If the number of parameters given doesn't match the statement.
         """
-        var rows = self.query(params)
+        self._bind(params)
+        var rows = Rows(self._run())
         if rows.next():
             return True
         return False
@@ -541,7 +679,8 @@ struct Statement[conn: MutOrigin](Movable):
         comptime assert conforms_to(
             T, FromSQL
         ), t"`T` must conform to the `FromSQL` trait. {reflect[T].name()} does not implement `FromSQL`."
-        var rows = self.query(params)
+        self._bind(params)
+        var rows = Rows(self._run())
         guard case .some(row) = rows.next() else:
             raise QueryReturnedNoRowsError()
         return row.get[T](0)

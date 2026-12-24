@@ -11,6 +11,7 @@ from zou.result import Column
 from zou.row import MappedRows, Row, RowIndex, Rows
 from zou.sqlstate import SqlState
 from zou.statement import Statement
+from zou.stream import RowStream
 from zou.transaction import DeleteBehavior, IsolationLevel, Savepoint, Transaction, TransactionOptions, TransactionState
 from zou.types.from_sql import FromSQL
 from zou.types.to_sql import ToSQL

@@ -1,7 +1,6 @@
 """A prepared statement and its bound parameters. Not meant for library consumers; use `Statement`."""
 from zou.error import PostgresError
-from zou.inner_connection import Parameter, _close_prepared
-from zou.libpq.types import MutExternalPointer, PGconn
+from zou.inner_connection import InnerConnection, Parameter
 from zou.placeholder import ParsedSql
 from zou.result import Column
 
@@ -11,8 +10,6 @@ struct RawStatement(
 ):
     """A statement that exists on the server, or one that will be sent when it is run."""
 
-    var conn: MutExternalPointer[PGconn]
-    """The connection the statement belongs to."""
     var name: String
     """The statement's name on the server. Empty if it is not prepared but sent along with each execution."""
     var parsed: ParsedSql
@@ -24,7 +21,6 @@ struct RawStatement(
 
     def __init__(
         out self,
-        conn: MutExternalPointer[PGconn],
         var parsed: ParsedSql,
         var name: String = "",
         var columns: List[Column] = [],
@@ -32,12 +28,10 @@ struct RawStatement(
         """Wraps a statement.
 
         Args:
-            conn: The connection the statement belongs to.
             parsed: The SQL.
             name: The statement's name on the server, if it is prepared.
             columns: The columns it returns, if it is prepared.
         """
-        self.conn = conn
         self.name = name^
         self.columns = columns^
         self.parameters = List[Parameter]()
@@ -50,14 +44,17 @@ struct RawStatement(
         for ref parameter in self.parameters:
             parameter = Parameter()
 
-    def finalize(deinit self) raises PostgresError:
+    def finalize(deinit self, mut conn: InnerConnection) raises PostgresError:
         """Closes the statement on the server, if it is prepared.
+
+        Args:
+            conn: The connection the statement belongs to.
 
         Raises:
             PostgresError: If the server can't be reached.
         """
         if self.name:
-            _close_prepared(self.conn, self.name^)
+            conn.close_prepared(self.name^)
 
     def forget(deinit self):
         """Drops the statement without telling the server, which closes it when the connection ends."""

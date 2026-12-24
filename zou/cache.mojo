@@ -1,4 +1,5 @@
 """Prepared statement cache used by `Connection.prepare_cached()`."""
+from zou.inner_connection import InnerConnection
 from zou.raw_statement import RawStatement
 
 
@@ -32,18 +33,22 @@ struct _CacheEntry(not Deinitable else "_CacheEntry must be explicitly destroyed
         """
         return self.stmt^
 
-    def finalize(deinit self):
-        """Closes the cached statement on the server. An error means the connection is gone, and is ignored."""
-        _finalize_quietly(self.stmt^)
+    def finalize(deinit self, mut conn: InnerConnection):
+        """Closes the cached statement on the server. An error means the connection is gone, and is ignored.
+
+        Args:
+            conn: The connection the statement belongs to.
+        """
+        _finalize_quietly(self.stmt^, conn)
 
     def forget(deinit self):
         """Drops the cached statement without telling the server."""
         self.stmt^.forget()
 
 
-def _finalize_quietly(var stmt: RawStatement):
+def _finalize_quietly(var stmt: RawStatement, mut conn: InnerConnection):
     try:
-        stmt^.finalize()
+        stmt^.finalize(conn)
     except:
         pass
 
@@ -114,7 +119,7 @@ struct StatementCache(not Deinitable else "StatementCache must be explicitly des
         """
         return self.entries.pop(index).into_statement()
 
-    def put(mut self, var key: String, var stmt: RawStatement):
+    def put(mut self, var key: String, var stmt: RawStatement, mut conn: InnerConnection):
         """Clears the bindings of `stmt` and stores it as the most recently used entry.
 
         If a statement with the same key is already cached (because two copies of
@@ -124,40 +129,46 @@ struct StatementCache(not Deinitable else "StatementCache must be explicitly des
         Args:
             key: The trimmed SQL text the statement was prepared from.
             stmt: The statement to cache.
+            conn: The connection the statements belong to.
         """
         if self.capacity == 0:
-            _finalize_quietly(stmt^)
+            _finalize_quietly(stmt^, conn)
             return
 
         stmt.clear_bindings()
 
         for i in range(len(self.entries)):
             if self.entries[i].key == key:
-                self.entries.pop(i).finalize()
+                self.entries.pop(i).finalize(conn)
                 break
 
         self.entries.append(_CacheEntry(key^, stmt^))
-        self._evict()
+        self._evict(conn)
 
-    def set_capacity(mut self, capacity: Int):
+    def set_capacity(mut self, capacity: Int, mut conn: InnerConnection):
         """Changes the maximum number of cached statements, evicting the least recently used ones if needed.
 
         Args:
             capacity: The new capacity. Zero disables caching.
+            conn: The connection the statements belong to.
         """
         self.capacity = max(capacity, 0)
-        self._evict()
+        self._evict(conn)
 
-    def flush(mut self):
-        """Finalizes every cached statement, leaving the cache empty but usable."""
+    def flush(mut self, mut conn: InnerConnection):
+        """Finalizes every cached statement, leaving the cache empty but usable.
+
+        Args:
+            conn: The connection the statements belong to.
+        """
         while len(self.entries) > 0:
-            self.entries.pop().finalize()
+            self.entries.pop().finalize(conn)
 
     def forget(deinit self):
         """Destroys the cache without closing its statements on the server, which does so when the connection ends."""
         self.entries^.deinit_with(_forget_entry)
 
-    def _evict(mut self):
+    def _evict(mut self, mut conn: InnerConnection):
         """Finalizes least recently used statements until the cache is within capacity."""
         while len(self.entries) > self.capacity:
-            self.entries.pop(0).finalize()
+            self.entries.pop(0).finalize(conn)

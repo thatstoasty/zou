@@ -351,11 +351,64 @@ trait FallibleIterator(Deinitable, Movable):
         ...
 
 
-struct BorrowedIterator[I: FallibleIterator, origin: MutOrigin](Iterator, Movable):
-    """A `for`-loop iterator over a `FallibleIterator` that is borrowed, not consumed.
+trait RowSource(Deinitable, Movable):
+    """Where mapped rows come from: `Rows`, which are in memory, or a `RowStream`, which is still being read."""
+
+    def _next_row(mut self) raises ZouError -> Optional[Row]:
+        """Moves to the next row.
+
+        Returns:
+            The next row, or `None` once every row has been returned.
+
+        Raises:
+            ZouError: If reading the row fails.
+        """
+        ...
+
+    def _finish(mut self) raises ZouError:
+        """Discards the rows that have not been read, so that the connection can be used again.
+
+        Raises:
+            ZouError: If the query fails before its end.
+        """
+        ...
+
+
+trait _ResettableSource(RowSource):
+    """A `RowSource` that can start again from its first row."""
+
+    def reset(mut self):
+        """Starts again from the first row."""
+        ...
+
+
+def _finish_quietly(mut rows: Some[RowSource]):
+    """Ends a `with` block that raised: its error matters more than another one from the query."""
+    try:
+        rows._finish()
+    except:
+        pass
+
+
+def _finish_block(mut rows: Some[RowSource], error: Optional[ZouError]) raises ZouError:
+    """Ends a `with` block that did not raise.
+
+    Args:
+        rows: The rows the block was reading.
+        error: The error that ended a `for` loop in the block, if any.
+    """
+    if error:
+        _finish_quietly(rows)
+        raise error.value().copy()
+    rows._finish()
+
+
+struct BorrowedIterator[I: FallibleIterator, origin: MutOrigin](ImplicitlyCopyable, Iterator):
+    """An iterator over a `FallibleIterator` that is borrowed, not consumed.
 
     Returned by `__iter__` when looping over a named variable, so the variable
-    is still available after the loop for `raise_if_error()`.
+    is still available after the loop for `raise_if_error()`. Also what a `with` block
+    is given, which reports the error itself when it ends.
 
     Parameters:
         I: The underlying fallible iterator type.
@@ -375,6 +428,41 @@ struct BorrowedIterator[I: FallibleIterator, origin: MutOrigin](Iterator, Movabl
             inner: The fallible iterator to borrow.
         """
         self.inner = inner
+
+    def __iter__(self) -> Self:
+        """Returns the iterator itself.
+
+        Returns:
+            The iterator.
+        """
+        return self
+
+    def next(mut self) raises ZouError -> Optional[Self.Element]:
+        """Returns the next element, or raises the error a `for` loop would stop at.
+
+        Returns:
+            The next element, or `None` when there are no more.
+
+        Raises:
+            ZouError: If producing the element fails.
+        """
+        if not self.inner[]._advance():
+            return None
+        return self.inner[]._current()
+
+    def collect(mut self) raises ZouError -> List[Self.Element] where conforms_to(Self.Element, Deinitable):
+        """Collects the remaining elements into a `List`.
+
+        Returns:
+            A `List` containing every remaining element.
+
+        Raises:
+            ZouError: If producing an element fails.
+        """
+        var result = List[Self.Element]()
+        while self.inner[]._advance():
+            result.append(self.inner[]._current())
+        return result^
 
     def __next__(mut self) raises StopIteration -> Self.Element:
         """Returns the next element.
@@ -439,7 +527,7 @@ struct OwnedIterator[I: FallibleIterator](Iterator, Movable):
         raise StopIteration()
 
 
-struct Rows(Iterator, Movable):
+struct Rows(Iterator, _ResettableSource):
     """The rows produced by executing a query.
 
     Step through them with `next()` or a `for` loop. The query has already finished and the rows are all
@@ -497,6 +585,18 @@ struct Rows(Iterator, Movable):
         guard case .some(row) = self.next() else:
             raise StopIteration()
         return row
+
+    def _next_row(mut self) raises ZouError -> Optional[Row]:
+        """Advances to the next row. See `next()`.
+
+        Returns:
+            The next row, or `None` once every row has been returned.
+        """
+        return self.next()
+
+    def _finish(mut self) raises ZouError:
+        """Does nothing: the rows are in memory."""
+        pass
 
     def raise_if_error(self):
         """Does nothing: iterating over rows can't fail. Kept so code written for slight still compiles."""
@@ -582,22 +682,23 @@ struct RowsIterator[origin: MutOrigin](Iterator, Movable):
         return self.rows[].__next__()
 
 
-struct MappedRows[T: Movable, F: RowTransformFn[T]](FallibleIterator):
+struct MappedRows[T: Movable, F: RowTransformFn[T], R: RowSource = Rows](FallibleIterator):
     """An iterator that transforms rows using a mapping function.
 
     Errors from `transform` are raised by `next()` and `collect()`. Because a `for` loop cannot
-    raise, it stops on the first error instead: loop over a named variable and call `raise_if_error()`
-    afterwards to check for one.
+    raise, it stops on the first error instead: use a `with` block, which raises the
+    error at its end, or loop over a named variable and call `raise_if_error()` afterwards.
 
     Parameters:
         T: The target type to map each row to.
         F: The type of the function applied to each row.
+        R: Where the rows come from.
     """
 
     comptime Element = Self.T
     """The type of elements produced by this iterator."""
 
-    var rows: Rows
+    var rows: Self.R
     """The underlying rows."""
     var _current_row: Optional[Row]
     """The row `_advance()` moved to."""
@@ -606,7 +707,7 @@ struct MappedRows[T: Movable, F: RowTransformFn[T]](FallibleIterator):
     var transform: Self.F
     """The function to apply to each row."""
 
-    def __init__(out self, var rows: Rows, var transform: Self.F):
+    def __init__(out self, var rows: Self.R, var transform: Self.F):
         """Initializes a new MappedRows iterator.
 
         Args:
@@ -637,8 +738,11 @@ struct MappedRows[T: Movable, F: RowTransformFn[T]](FallibleIterator):
 
         Returns:
             True if there is a next row, False when done.
+
+        Raises:
+            ZouError: If reading the row fails, which can only happen for streamed rows.
         """
-        self._current_row = self.rows.next()
+        self._current_row = self.rows._next_row()
         return Bool(self._current_row)
 
     def _current(mut self) raises ZouError -> Self.T:
@@ -672,8 +776,40 @@ struct MappedRows[T: Movable, F: RowTransformFn[T]](FallibleIterator):
         if self.error:
             raise self.error.value().copy()
 
-    def reset(mut self):
-        """Starts again from the first row, without running the query again."""
+    def __enter__(mut self) -> BorrowedIterator[Self, origin_of(self)]:
+        """Enters a `with` block that raises the error a `for` loop inside it stopped at.
+
+        Returns:
+            An iterator over these rows.
+        """
+        return BorrowedIterator(Pointer(to=self))
+
+    def __exit__(mut self) raises ZouError:
+        """Leaves the `with` block, discarding rows that have not been read.
+
+        Raises:
+            ZouError: The error that ended a `for` loop in the block, or that the query failed with.
+        """
+        _finish_block(self.rows, self.error)
+
+    # With any other bound on `E`, the compiler silently calls the `__exit__` above instead.
+    def __exit__[E: AnyType](mut self, error: E) -> Bool:
+        """Leaves the `with` block because of an error.
+
+        Parameters:
+            E: The type of the error.
+
+        Args:
+            error: The error.
+
+        Returns:
+            False, so that the error is raised further.
+        """
+        _finish_quietly(self.rows)
+        return False
+
+    def reset(mut self) where conforms_to(Self.R, _ResettableSource):
+        """Starts again from the first row, without running the query again. Not available for streamed rows."""
         self.rows.reset()
         self.error = None
 
@@ -731,28 +867,29 @@ def __all_dtors_are_trivial[T: AnyType]() -> Bool:
     return True
 
 
-struct TypedRows[T: MoveDestructible](FallibleIterator):
+struct TypedRows[T: MoveDestructible, R: RowSource = Rows](FallibleIterator):
     """An iterator that converts each row into the struct `T`, field by field.
 
     Errors from converting a column are raised by `next()` and `collect()`. Because a `for` loop cannot
-    raise, it stops on the first error instead: loop over a named variable and call `raise_if_error()`
-    afterwards to check for one.
+    raise, it stops on the first error instead: use a `with` block, which raises the
+    error at its end, or loop over a named variable and call `raise_if_error()` afterwards.
 
     Parameters:
         T: The target struct type to map each row to. Must be a struct type where each field implements FromSQL.
+        R: Where the rows come from.
     """
 
     comptime Element = Self.T
     """The type of elements produced by this iterator."""
 
-    var rows: Rows
+    var rows: Self.R
     """The underlying rows."""
     var _current_row: Optional[Row]
     """The row `_advance()` moved to."""
     var error: Optional[ZouError]
     """The error that ended a `for` loop over these rows, if any."""
 
-    def __init__(out self, var rows: Rows):
+    def __init__(out self, var rows: Self.R):
         """Initializes a new TypedRows iterator.
 
         Args:
@@ -835,8 +972,11 @@ struct TypedRows[T: MoveDestructible](FallibleIterator):
 
         Returns:
             True if there is a next row, False when done.
+
+        Raises:
+            ZouError: If reading the row fails, which can only happen for streamed rows.
         """
-        self._current_row = self.rows.next()
+        self._current_row = self.rows._next_row()
         return Bool(self._current_row)
 
     def _current(mut self) raises ZouError -> Self.T:
@@ -869,8 +1009,40 @@ struct TypedRows[T: MoveDestructible](FallibleIterator):
         if self.error:
             raise self.error.value().copy()
 
-    def reset(mut self):
-        """Starts again from the first row, without running the query again."""
+    def __enter__(mut self) -> BorrowedIterator[Self, origin_of(self)]:
+        """Enters a `with` block that raises the error a `for` loop inside it stopped at.
+
+        Returns:
+            An iterator over these rows.
+        """
+        return BorrowedIterator(Pointer(to=self))
+
+    def __exit__(mut self) raises ZouError:
+        """Leaves the `with` block, discarding rows that have not been read.
+
+        Raises:
+            ZouError: The error that ended a `for` loop in the block, or that the query failed with.
+        """
+        _finish_block(self.rows, self.error)
+
+    # With any other bound on `E`, the compiler silently calls the `__exit__` above instead.
+    def __exit__[E: AnyType](mut self, error: E) -> Bool:
+        """Leaves the `with` block because of an error.
+
+        Parameters:
+            E: The type of the error.
+
+        Args:
+            error: The error.
+
+        Returns:
+            False, so that the error is raised further.
+        """
+        _finish_quietly(self.rows)
+        return False
+
+    def reset(mut self) where conforms_to(Self.R, _ResettableSource):
+        """Starts again from the first row, without running the query again. Not available for streamed rows."""
         self.rows.reset()
         self.error = None
 

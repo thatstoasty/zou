@@ -13,11 +13,12 @@
 - **Parameter Binding**: Positional (`$1`, `?1`) and named (`:name`) parameters
 - **Type-Safe Queries**: Retrieve data with type-checked column access
 - **Row Mapping**: Transform rows into your own structs, with a function or by reflection
+- **Streaming**: Read results larger than memory, a chunk of rows at a time
 - **Transactions**: Isolation levels, read-only and deferrable transactions
 - **Savepoints**: Nested savepoints for fine-grained rollback control
 - **Structured Errors**: SQLSTATE codes, constraint names, and the offset of a mistake in your SQL
 
-What is planned but not there yet, such as `COPY`, streaming results and `LISTEN`/`NOTIFY`, is in [FUTURE.md](FUTURE.md).
+What is planned but not there yet, such as `COPY` and `LISTEN`/`NOTIFY`, is in [FUTURE.md](FUTURE.md).
 
 ## Adding the `zou` package to your project
 
@@ -123,7 +124,7 @@ def main() raises:
         print("Age:", row.get[Int](2))
 ```
 
-`query()` fetches every row into memory. Rows stay valid for as long as you keep them, even after the statement or connection is gone, and you can run other statements while iterating.
+`query()` fetches every row into memory. Rows stay valid for as long as you keep them, even after the statement or connection is gone, and you can run other statements while iterating. For results too large for that, see [Streaming Large Results](#streaming-large-results).
 
 ### Using Parameters
 
@@ -207,9 +208,45 @@ def main() raises:
         print("No user with that id")
 ```
 
-A `for` loop can't raise, so a loop over mapped rows ends early if a row can't be converted. Call `raise_if_error()` on the iterator afterwards to find out, or use `collect()`, which raises.
+A `for` loop can't raise, so a loop over mapped rows ends early if a row can't be converted. To find out, put the loop in a `with` block (`with stmt.query(to_user) as users:`), which raises the error at its end, call `raise_if_error()` on the iterator afterwards, or use `collect()`, which raises.
+
+Pass a closure that captures variables by name, as `stmt.query(transform=f)`. Without the name, the compiler takes it for the parameters.
 
 Reflection needs either a `Defaultable` struct, or one whose fields are all trivially destructible.
+
+### Streaming Large Results
+
+`stream()` takes the same arguments as `query()`, but reads the rows from the server while you use them, holding 100 at a time in memory (`chunk_size`):
+
+```mojo
+from zou import Connection, Row
+
+def to_square(row: Row) raises -> Int:
+    return row.get[Int](0) ** 2
+
+def main() raises:
+    var db = Connection.open()
+
+    with db.stream("SELECT generate_series(1, $1::int)", [1000000]) as rows:
+        for row in rows:
+            if row.get[Int](0) % 250000 == 0:
+                print(row.get[Int](0))
+
+    # With a transform, on a prepared statement, or in a transaction
+    var stmt = db.prepare("SELECT generate_series(1, 10)")
+    with stmt.stream(to_square) as squares:
+        for square in squares:
+            print(square)
+
+    with db.transaction(read_only=True) as tx:
+        with tx.stream("SELECT 1", chunk_size=1000) as rows:
+            for row in rows:
+                print(row.get[Int](0))
+```
+
+- **Use a `with` block.** A query can fail after its first rows. The loop then stops, and the end of the block raises the error. Up to `chunk_size - 1` rows from just before the failure are lost.
+- **The connection is busy** until the last row has been read or the block ends. Running anything else on it raises an error with the code `SqlState.OBJECT_IN_USE`, and the stream carries on unharmed. Use a second connection to write while reading.
+- **Leaving early reads and discards the rest**, which takes a while if there is a lot left. Add a `LIMIT` if you only need the start.
 
 ### Transactions
 
@@ -398,7 +435,7 @@ Change the imports from `slight` to `zou`, and `Connection.open_in_memory()` to 
 | An error inside a transaction | You can carry on | The transaction must be rolled back, or the savepoint around the failure |
 | `execute_batch` that fails halfway | Earlier statements stay | Everything in the batch is undone |
 | `execute` on SQL that returns rows | Raises before running it | The same for a prepared statement. `Connection.execute` raises afterwards, so the statement has taken effect |
-| Reading rows | Steps through them; a row is only valid until the next one | All fetched at once; rows stay valid |
+| Reading rows | Steps through them; a row is only valid until the next one | `query()` fetches all at once; rows stay valid. `stream()` reads them bit by bit, like slight, but keeps the connection busy |
 | `Row` in signatures | `Row[conn, stmt]` | `Row` |
 | Errors | `SlightError`, `SqliteResult`, `sqlite_error()` | `ZouError`, `SqlState`, `postgres_error()` |
 | `close()` | Returns a result code | Returns nothing |

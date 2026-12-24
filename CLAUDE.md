@@ -46,14 +46,15 @@ zou/result.mojo             `RawResult`: owns a PGresult; decodes values by colu
 zou/inner_connection.mojo   `InnerConnection`: owns the PGconn
 zou/raw_statement.mojo      `RawStatement`: SQL, parameters, and the server-side statement's name
         ↓
-zou/{connection,statement,row,transaction}.mojo   public API
+zou/{connection,statement,row,stream,transaction}.mojo   public API
 ```
 
 To add a libpq function: its field and loading in `handle.mojo`, a wrapper in the matching `zou/libpq/*.mojo`, then a safe method on `InnerConnection`, then the public method.
 
 ### Design decisions
 
-- **Results are buffered.** `Row` shares ownership of the `RawResult`, so rows outlive the statement and connection and need no origin parameters.
+- **`query()` buffers its result; `stream()` holds one chunk.** `Row` shares ownership of the `RawResult`, a whole result or a chunk, so rows outlive the statement and connection and need no origin parameters.
+- **A busy connection refuses everything else.** While a stream is open, libpq would silently throw away its unread rows if another command ran, and the borrow checker doesn't prevent that. Every method of `InnerConnection` that sends something calls `check_idle()` first. Statements dropped meanwhile are closed afterwards (`_pending_close`). A transaction dropped meanwhile calls `interrupt()`, which makes the stream raise.
 - **Values travel as text**, except `bytea` parameters, which are binary. Parameters are sent without a type, so the server infers it. Results are decoded by column OID (`DataType.from_oid`); a type without a case is text.
 - **One round trip for one-shot SQL.** `Connection.execute`, `one_row`, `maybe_one_row` and `one_column` use an unprepared statement (`PQexecParams`). `prepare` is `PQprepare` + `PQdescribePrepared`. This is why `execute` can refuse a row-returning prepared statement before running it, but a one-shot one only afterwards.
 - **Statements are closed with `PQclosePrepared`** (libpq 17), because `DEALLOCATE` fails inside an aborted transaction.
@@ -66,7 +67,9 @@ To add a libpq function: its field and loading in `handle.mojo`, a wrapper in th
 
 `InnerConnection` and `RawStatement` opt out of implicit destruction (`not Deinitable else "..."`), so the compiler forces an explicit `close()`/`finalize()`. Don't turn these into regular destructors.
 
-A type holding a raw C pointer derived from another Mojo value must carry that value's origin or shared ownership. Mojo destroys a value after its last visible use, not at the end of the scope.
+A type holding a raw C pointer derived from another Mojo value must carry that value's origin or shared ownership. Mojo destroys a value after its last visible use, not at the end of the scope. This is not transitive: `RowStream[origin_of(tx)]` keeps `tx` alive but not the connection `tx` points to, so name both, as in `origin_of(self, self.conn[])`.
+
+A context manager's `__exit__` for errors must be `__exit__[E: AnyType](mut self, error: E) -> Bool`. With another bound on `E`, the compiler silently calls the `__exit__` without an argument instead.
 
 ## Known, accepted limitations
 

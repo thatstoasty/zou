@@ -10,6 +10,8 @@ Features left out of the first version, written so that Claude (or anyone) can t
 - Signatures here were not compiled. libpq facts come from its documentation; check them against the [libpq manual](https://www.postgresql.org/docs/current/libpq.html) when planning.
 - When a feature ships, delete its entry and add it to CHANGELOG.md and README.md.
 
+The [plan for `copy-in` and `copy-out`](plans/copy.md) is ready to build.
+
 ## Index
 
 | ID | Feature | Size | Priority | Depends on |
@@ -19,7 +21,6 @@ Features left out of the first version, written so that Claude (or anyone) can t
 | [types-datetime-uuid-json](#types-datetime-uuid-json) | Date, time, uuid and json types | M | High | |
 | [copy-in](#copy-in) | `COPY FROM STDIN` writer | M | High | |
 | [copy-out](#copy-out) | `COPY TO STDOUT` reader | M | High | |
-| [streaming](#streaming) | Row-by-row results | M | High | |
 | [cancel](#cancel) | Cancel a running query | M | Medium | |
 | [arrays](#arrays) | Array parameters and columns | M | Medium | |
 | [statement-reprepare](#statement-reprepare) | Re-prepare after a schema change | S | Medium | |
@@ -96,7 +97,7 @@ Features left out of the first version, written so that Claude (or anyone) can t
   - Leaving the block because of an error must call `PQputCopyEnd` with a message, so that nothing is loaded.
   - After `PQputCopyEnd`, call `PQgetResult` until it returns null; errors in the data are only reported there.
   - The connection can't be used for anything else meanwhile. Holding a mutable borrow of it, as `Transaction` does, expresses that.
-  - Buffer rows: one `PQputCopyData` per row is slow.
+  - No need to buffer rows: libpq does, and one `PQputCopyData` per row measured as fast as large batches.
 - **Tests**: round trip of special characters and NULL, an aborted copy, a bad row, and use of the connection afterwards.
 
 ## copy-out
@@ -109,26 +110,13 @@ Features left out of the first version, written so that Claude (or anyone) can t
 - **Tests**: a large export, stopping early, an error halfway.
 - **Depends on**: nothing, but share the unescaping code with `copy-in`.
 
-## streaming
-
-- **Goal**: process results larger than memory. Today every result is buffered.
-- **API**: `stmt.stream(params)` returning an iterator that borrows the connection. `query()` stays buffered.
-- **libpq**: `PQsendQueryPrepared`, `PQsendQueryParams`, `PQsetSingleRowMode`, `PQsetChunkedRowsMode` (libpq 17), `PQgetResult`.
-- **Touches**: `zou/inner_connection.mojo`, `zou/statement.mojo`, `zou/row.mojo`, `zou/result.mojo`, `zou/libpq/types.mojo` (`PGRES_SINGLE_TUPLE`, `PGRES_TUPLES_CHUNK`).
-- **Pitfalls**:
-  - An error can arrive after rows were delivered, so iteration can fail. `Rows.raise_if_error()` does nothing today and exists for this; `MappedRows` shows the pattern.
-  - The connection is busy until the result is drained. Dropping the iterator early must drain or cancel.
-  - `Row` owns a share of its `RawResult`, so chunked rows can stay valid at the cost of keeping their chunk alive. Keep that property.
-  - Prefer chunks: single-row mode allocates one result per row.
-- **Tests**: `generate_series(1, 1000000)` with bounded memory, an early stop, an error halfway (`SELECT 1/(5-g) FROM generate_series(1, 10) g`).
-
 ## cancel
 
 - **Goal**: stop a running query from another thread or a timeout. slight calls this `get_interrupt_handle()`.
 - **API**: `var handle = db.cancel_handle(); handle.cancel()`.
 - **libpq**: the encrypted API of libpq 17: `PQcancelCreate`, `PQcancelBlocking`, `PQcancelStatus`, `PQcancelErrorMessage`, `PQcancelFinish`. Avoid the older `PQcancel`, which doesn't use encryption.
 - **Touches**: new `zou/cancel.mojo`, handle, `zou/connection.mojo`.
-- **Pitfalls**: the handle must stay usable while the connection is mutably borrowed by a running query, so it can't borrow the connection. A cancel can arrive too late, or hit the next query. The query fails with `57014` (add a name to `SqlState`). `SET statement_timeout` already covers simple timeouts: say so in the README.
+- **Pitfalls**: the handle must stay usable while the connection is mutably borrowed by a running query, so it can't borrow the connection. A cancel can arrive too late, or hit the next query. The query fails with `57014` (add a name to `SqlState`). `SET statement_timeout` already covers simple timeouts: say so in the README. `RowStream` could then offer to cancel instead of discarding rows when it is left early; inside a transaction that aborts the transaction.
 - **Tests**: cancel `SELECT pg_sleep(30)` from a second thread, then reuse the connection.
 
 ## arrays
@@ -182,7 +170,7 @@ Features left out of the first version, written so that Claude (or anyone) can t
 
 ## server-cursors
 
-- **Goal**: scroll through a large result while running other statements on the connection, which `streaming` can't do.
+- **Goal**: scroll through a large result while running other statements on the connection, which `stream()` can't do.
 - **API**: `tx.cursor(sql, params)` with `fetch(n)`.
 - **libpq**: none: `DECLARE`, `FETCH`, `CLOSE`.
 - **Touches**: new `zou/cursor.mojo`, `zou/transaction.mojo`.

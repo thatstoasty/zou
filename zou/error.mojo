@@ -6,6 +6,7 @@ from zou.libpq.result import PQresultErrorField, PQresultErrorMessage
 from zou.libpq.types import (
     PG_DIAG_COLUMN_NAME,
     PG_DIAG_CONSTRAINT_NAME,
+    PG_DIAG_CONTEXT,
     PG_DIAG_MESSAGE_DETAIL,
     PG_DIAG_MESSAGE_HINT,
     PG_DIAG_MESSAGE_PRIMARY,
@@ -48,6 +49,8 @@ struct PostgresError(Copyable, Writable):
     var position: Optional[Int]
     """Where in the statement the error is: a 1-based character position in the SQL sent to the server,
     in which placeholders have been rewritten to `$N`. `SQLInputError.offset` refers to the original SQL."""
+    var context: Optional[String]
+    """What the server was doing, e.g. which PL/pgSQL function it was running. Not part of the printed error."""
     var schema: Optional[String]
     """The schema the error is about, if any."""
     var table: Optional[String]
@@ -70,6 +73,7 @@ struct PostgresError(Copyable, Writable):
         self.detail = None
         self.hint = None
         self.position = None
+        self.context = None
         self.schema = None
         self.table = None
         self.column = None
@@ -121,6 +125,7 @@ struct PostgresError(Copyable, Writable):
                 error.position = Int(position)
             except:
                 pass
+        error.context = field(PG_DIAG_CONTEXT)
         error.schema = field(PG_DIAG_SCHEMA_NAME)
         error.table = field(PG_DIAG_TABLE_NAME)
         error.column = field(PG_DIAG_COLUMN_NAME)

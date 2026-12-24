@@ -98,6 +98,14 @@ struct libpq_handle(Movable):
     """Cached `PQdescribePrepared`."""
     var _PQclosePrepared: _DLCallable[Optional[MutExternalPointer[PGresult]], ImmUntrackedOrigin]
     """Cached `PQclosePrepared`."""
+    var _PQsendQueryParams: _DLCallable[c_int, ImmUntrackedOrigin]
+    """Cached `PQsendQueryParams`."""
+    var _PQsendQueryPrepared: _DLCallable[c_int, ImmUntrackedOrigin]
+    """Cached `PQsendQueryPrepared`."""
+    var _PQsetChunkedRowsMode: _DLCallable[c_int, ImmUntrackedOrigin]
+    """Cached `PQsetChunkedRowsMode`."""
+    var _PQgetResult: _DLCallable[Optional[MutExternalPointer[PGresult]], ImmUntrackedOrigin]
+    """Cached `PQgetResult`."""
     var _PQclear: _DLCallable[NoneType, ImmUntrackedOrigin]
     """Cached `PQclear`."""
     var _PQresultStatus: _DLCallable[c_int, ImmUntrackedOrigin]
@@ -151,6 +159,10 @@ struct libpq_handle(Movable):
             self._PQexecPrepared = _resolve[Optional[MutExternalPointer[PGresult]]](self.lib, "PQexecPrepared")
             self._PQdescribePrepared = _resolve[Optional[MutExternalPointer[PGresult]]](self.lib, "PQdescribePrepared")
             self._PQclosePrepared = _resolve[Optional[MutExternalPointer[PGresult]]](self.lib, "PQclosePrepared")
+            self._PQsendQueryParams = _resolve[c_int](self.lib, "PQsendQueryParams")
+            self._PQsendQueryPrepared = _resolve[c_int](self.lib, "PQsendQueryPrepared")
+            self._PQsetChunkedRowsMode = _resolve[c_int](self.lib, "PQsetChunkedRowsMode")
+            self._PQgetResult = _resolve[Optional[MutExternalPointer[PGresult]]](self.lib, "PQgetResult")
             self._PQclear = _resolve[NoneType](self.lib, "PQclear")
             self._PQresultStatus = _resolve[c_int](self.lib, "PQresultStatus")
             self._PQresultErrorMessage = _resolve[ImmExternalPointer[c_char]](self.lib, "PQresultErrorMessage")

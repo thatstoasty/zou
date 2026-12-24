@@ -6,10 +6,12 @@ from zou.libpq.types import PQTRANS_ACTIVE, PQTRANS_IDLE, PQTRANS_INERROR, PQTRA
 from zou.params import Params
 from zou.placeholder import ParsedSql
 from zou.raw_statement import RawStatement
-from zou.row import RowTransformFn
+from zou.row import MappedRows, RowTransformFn, TypedRows
 from zou.statement import Statement
+from zou.stream import DEFAULT_CHUNK_SIZE, RowStream
 from zou.transaction import IsolationLevel, Savepoint, Transaction, TransactionOptions, TransactionState
 from zou.types.from_sql import FromSQL
+from zou.util import MoveDestructible
 
 
 struct Connection(Movable):
@@ -126,7 +128,8 @@ struct Connection(Movable):
         return TransactionState.unknown
 
     def changes(self) -> Int64:
-        """Returns the number of rows changed, inserted, or deleted by the most recent `execute()` or `execute_batch()`.
+        """Returns the number of rows changed, inserted, or deleted by the most recent `execute()` or `execute_batch()`,
+        or by `stream()` with a statement that returns no rows.
 
         Returns:
             The number of rows changed. For a batch, that of its last statement.
@@ -171,7 +174,7 @@ struct Connection(Movable):
         var name = self.db.next_statement_name()
         try:
             var description = self.db.prepare(name.copy(), parsed.sql.copy())
-            return RawStatement(self.db._ptr, parsed^, name^, description.columns.copy())
+            return RawStatement(parsed^, name^, description.columns.copy())
         except e:
             raise _statement_error(e^, parsed)
 
@@ -211,7 +214,7 @@ struct Connection(Movable):
         Raises:
             NoStatementError: If the SQL string contains no statement.
         """
-        var stmt = RawStatement(self.db._ptr, self._parse(sql^))
+        var stmt = RawStatement(self._parse(sql^))
         return Statement[origin_of(self)](Pointer(to=self), stmt^)
 
     def prepare_cached(mut self, sql: String) raises ZouError -> Statement[origin_of(self)]:
@@ -266,14 +269,14 @@ struct Connection(Movable):
         Args:
             capacity: The maximum number of cached statements.
         """
-        self.cache.set_capacity(capacity)
+        self.cache.set_capacity(capacity, self.db)
 
     def flush_prepared_statement_cache(mut self):
         """Closes every idle statement in the `prepare_cached()` cache.
 
         Statements currently in use are not affected; they return to the cache when dropped.
         """
-        self.cache.flush()
+        self.cache.flush(self.db)
 
     def prepared_statement_cache_len(self) -> Int:
         """Returns the number of idle statements in the `prepare_cached()` cache.
@@ -412,6 +415,125 @@ struct Connection(Movable):
         """
         var stmt = self._unprepared(sql^)
         return stmt.maybe_one_row(transform^, params)
+
+    def _stream[
+        P: AnyType
+    ](mut self, var sql: String, params: P, chunk_size: Int) raises ZouError -> RowStream[origin_of(self)]:
+        """Starts a stream. See `stream()`.
+
+        Parameters:
+            P: The type of the parameters to bind.
+
+        Args:
+            sql: The SQL query to execute.
+            params: The parameters to bind.
+            chunk_size: How many rows to hold in memory at a time.
+
+        Returns:
+            The rows.
+
+        Raises:
+            ZouError: See `stream()`.
+        """
+        var stmt = self._unprepared(sql^)
+        stmt._bind(params)
+        var stream = stmt._stream(chunk_size)
+        # The stream needs the connection, but not the unprepared statement, of which it has copied the SQL.
+        return stream^._rebind_origin[origin_of(self)]()
+
+    def stream[
+        P: AnyType, //
+    ](mut self, var sql: String, params: P = (), *, chunk_size: Int = DEFAULT_CHUNK_SIZE) raises ZouError -> RowStream[
+        origin_of(self)
+    ]:
+        """Runs a query and returns its rows while the server is still sending them.
+
+        This takes one round trip to start, like `one_row()`. The connection is busy until the last row has been
+        read. See `RowStream`, also for why to use a `with` block.
+
+        Parameters:
+            P: The type of the parameters to bind. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+
+        Args:
+            sql: The SQL query to execute.
+            params: Parameters to bind to the statement. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+            chunk_size: How many rows to hold in memory at a time. At least 1.
+
+        Returns:
+            The rows.
+
+        Raises:
+            PostgresError: If the server reports an error before the first rows, or the connection is busy with
+                another stream. Later errors are raised while reading.
+            InvalidParameterCountError: If the number of parameters given doesn't match the statement.
+        """
+        return self._stream(sql^, params, chunk_size)
+
+    def stream[
+        T: Movable,
+        F: RowTransformFn[T],
+        P: AnyType,
+        //,
+    ](
+        mut self, var sql: String, var transform: F, params: P = (), *, chunk_size: Int = DEFAULT_CHUNK_SIZE
+    ) raises ZouError -> MappedRows[T, F, RowStream[origin_of(self)]]:
+        """Runs a query and transforms its rows while the server is still sending them.
+
+        This takes one round trip to start, like `one_row()`. The connection is busy until the last row has been
+        read. See `RowStream`, also for why to use a `with` block.
+
+        Parameters:
+            T: The type that each row will be transformed into.
+            F: The type of the transform function.
+            P: The type of the parameters to bind. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+
+        Args:
+            sql: The SQL query to execute.
+            transform: A function that takes a `Row` and returns a `T`. Pass a closure with captures by name,
+                as `transform=f`: otherwise the compiler takes it for `params`.
+            params: Parameters to bind to the statement. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+            chunk_size: How many rows to hold in memory at a time. At least 1.
+
+        Returns:
+            An iterator that yields transformed rows.
+
+        Raises:
+            PostgresError: If the server reports an error before the first rows, or the connection is busy with
+                another stream. Later errors are raised while reading.
+            InvalidParameterCountError: If the number of parameters given doesn't match the statement.
+        """
+        return self._stream(sql^, params, chunk_size).map(transform^)
+
+    def stream[
+        P: AnyType,
+        //,
+        T: MoveDestructible,
+    ](mut self, var sql: String, params: P = (), *, chunk_size: Int = DEFAULT_CHUNK_SIZE) raises ZouError -> TypedRows[
+        T, RowStream[origin_of(self)]
+    ]:
+        """Runs a query and converts its rows into the struct `T` while the server is still sending them.
+
+        This takes one round trip to start, like `one_row()`. The connection is busy until the last row has been
+        read. See `RowStream`, also for why to use a `with` block.
+
+        Parameters:
+            P: The type of the parameters to bind. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+            T: The type that each row will be transformed into.
+
+        Args:
+            sql: The SQL query to execute.
+            params: Parameters to bind to the statement. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+            chunk_size: How many rows to hold in memory at a time. At least 1.
+
+        Returns:
+            An iterator that yields converted rows.
+
+        Raises:
+            PostgresError: If the server reports an error before the first rows, or the connection is busy with
+                another stream. Later errors are raised while reading.
+            InvalidParameterCountError: If the number of parameters given doesn't match the statement.
+        """
+        return self._stream(sql^, params, chunk_size).as_type[T]()
 
     def table_exists(mut self, table: String, schema: Optional[String] = None) raises ZouError -> Bool:
         """Check if a table, partitioned table or foreign table exists.

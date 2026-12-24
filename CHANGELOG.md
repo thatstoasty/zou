@@ -17,4 +17,5 @@ Requires Mojo 1.3.0 and libpq 17.
 - `$1`, `?1` and `:name` placeholders.
 - Transactions with isolation levels, and nested savepoints.
 - A prepared statement cache.
+- `stream()`, for results larger than memory.
 - `ZouError` and `SqlState`.

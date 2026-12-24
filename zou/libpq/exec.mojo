@@ -128,3 +128,84 @@ def PQclosePrepared(
         A result saying whether it worked, or NULL if the command could not be sent.
     """
     return libpq()._PQclosePrepared(conn, stmtName)
+
+
+def PQsendQueryParams(
+    conn: MutPointer[PGconn, _],
+    command: ImmPointer[c_char, _],
+    nParams: c_int,
+    paramTypes: Optional[ImmExternalPointer[Oid]],
+    paramValues: ImmPointer[Optional[ImmPointer[c_char, ImmUntrackedOrigin]], _],
+    paramLengths: ImmPointer[c_int, _],
+    paramFormats: ImmPointer[c_int, _],
+    resultFormat: c_int,
+) -> c_int:
+    """Sends a single SQL command with separately passed parameters, without waiting for its result.
+
+    Args:
+        conn: The connection.
+        command: A single SQL command.
+        nParams: The number of parameters.
+        paramTypes: Parameter type OIDs, or NULL to let the server infer them.
+        paramValues: Parameter values; NULL entries are SQL NULLs.
+        paramLengths: Lengths of the binary-format values.
+        paramFormats: 0 for text and 1 for binary, per parameter.
+        resultFormat: 0 for text results and 1 for binary.
+
+    Returns:
+        1 if the command was sent, 0 if not. Read its results with `PQgetResult`.
+    """
+    return libpq()._PQsendQueryParams(
+        conn, command, nParams, paramTypes, paramValues, paramLengths, paramFormats, resultFormat
+    )
+
+
+def PQsendQueryPrepared(
+    conn: MutPointer[PGconn, _],
+    stmtName: ImmPointer[c_char, _],
+    nParams: c_int,
+    paramValues: ImmPointer[Optional[ImmPointer[c_char, ImmUntrackedOrigin]], _],
+    paramLengths: ImmPointer[c_int, _],
+    paramFormats: ImmPointer[c_int, _],
+    resultFormat: c_int,
+) -> c_int:
+    """Runs a prepared statement without waiting for its result.
+
+    Args:
+        conn: The connection.
+        stmtName: The name of the statement.
+        nParams: The number of parameters.
+        paramValues: Parameter values; NULL entries are SQL NULLs.
+        paramLengths: Lengths of the binary-format values.
+        paramFormats: 0 for text and 1 for binary, per parameter.
+        resultFormat: 0 for text results and 1 for binary.
+
+    Returns:
+        1 if the command was sent, 0 if not. Read its results with `PQgetResult`.
+    """
+    return libpq()._PQsendQueryPrepared(conn, stmtName, nParams, paramValues, paramLengths, paramFormats, resultFormat)
+
+
+def PQsetChunkedRowsMode(conn: MutPointer[PGconn, _], chunkSize: c_int) -> c_int:
+    """Makes `PQgetResult` return the rows of the command just sent in chunks. New in libpq 17.
+
+    Args:
+        conn: The connection.
+        chunkSize: The maximum number of rows per result.
+
+    Returns:
+        1 if the mode was set, 0 if this was not called right after sending a command.
+    """
+    return libpq()._PQsetChunkedRowsMode(conn, chunkSize)
+
+
+def PQgetResult(conn: MutPointer[PGconn, _]) -> Optional[MutExternalPointer[PGresult]]:
+    """Waits for the next result of a command that was sent.
+
+    Args:
+        conn: The connection.
+
+    Returns:
+        The next result, or NULL once the command is done and the connection is ready for another one.
+    """
+    return libpq()._PQgetResult(conn)

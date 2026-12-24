@@ -107,7 +107,7 @@ def test_sqlstate() raises:
     assert_equal(code.class_code(), "23")
     assert_equal(code.name().value(), "unique_violation")
     assert_equal(String(SqlState("P0001")), "P0001")
-    assert_false(SqlState("55006").name())
+    assert_false(SqlState("55000").name())
 
 
 def main() raises:
