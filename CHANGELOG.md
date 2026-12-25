@@ -23,9 +23,13 @@ Requires Mojo 1.3.0 and libpq 17.
 - `pipeline()`, to send statements without waiting for each reply.
 - `Transaction.cursor()`, for server-side cursors.
 - `List`, `Array` and `Span` as array parameters, and array columns as `List`.
+- `Uuid`, `Date`, `Time`, `Timestamp`, `TimestampTz` and `Interval`.
 - `listen()`, `notify()` and `notifications()`.
 - `cancel_handle()`, to stop a running statement.
-- `is_closed()`, `reset()` and `ping()`.
+- `is_closed()`, `is_valid()`, `reset()` and `ping()`.
+- `query()` on `Connection`, `Transaction` and `Savepoint`, and `one_row()` and `maybe_one_row()` that return a `Row`.
+- `Client`, a trait for functions that work with a connection, a transaction or a savepoint.
+- `Config`, which quotes connection settings and hides passwords when printed.
 - `prepare()` and `prepare_cached()` on `Transaction` and `Savepoint`.
 - Cached statements are prepared again after a schema change.
 - `ConnectionPool`, to share connections between threads.
@@ -36,4 +40,4 @@ Requires Mojo 1.3.0 and libpq 17.
 - Prepared statements return binary results when that gives the same values faster.
 - `-D LIBPQ_STATIC`, to link libpq statically.
 - Benchmarks.
-- `ZouError` and `SqlState`.
+- `ZouError` and `SqlState`. Printing an error gives its message; `repr()` also gives its cases.

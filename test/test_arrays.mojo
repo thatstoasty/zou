@@ -53,7 +53,7 @@ def test_text() raises:
         assert_equal(db.one_column[String]("SELECT ($1::text[])[$2]", (words.copy(), i + 1)), words[i])
     assert_equal(db.one_column[List[String]]("SELECT ARRAY['a', 'b']::varchar(5)[]"), ["a", "b"])
     var nul: List[String] = ["a\0b"]
-    with assert_raises(contains="nul_byte"):
+    with assert_raises(contains="NUL byte"):
         _ = db.one_column[String]("SELECT $1::text[]", (nul^,))
 
 

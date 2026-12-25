@@ -3,7 +3,7 @@ from harness import run_suite
 from std.testing import TestSuite, assert_equal, assert_false, assert_raises, assert_true
 from zou.params import Params
 
-from zou import Connection, Int, SqlState, String, ZouError
+from zou import Connection, Int, Row, SqlState, String, ZouError
 
 
 def _error[P: AnyType](mut db: Connection, sql: String, params: P = ()) raises -> ZouError:
@@ -39,7 +39,7 @@ def test_syntax_error_offset() raises:
         case .prepare(.sql_input(e)):
             assert_equal(e.offset, 16)
             assert_true(e.error.code.value() == SqlState.UNDEFINED_COLUMN)
-            assert_true(String(e).endswith(": oops)"), String(e))
+            assert_true(String(e).endswith(": oops"), String(e))
         case other:
             raise Error("unexpected error: ", other)
 
@@ -108,6 +108,43 @@ def test_sqlstate() raises:
     assert_equal(code.name().value(), "unique_violation")
     assert_equal(String(SqlState("P0001")), "P0001")
     assert_false(SqlState("55000").name())
+
+
+def test_messages() raises:
+    """Messages say what went wrong, without the names of the cases around it. `repr()` has those."""
+    var db = open_db()
+
+    def message(mut db: Connection, sql: String) raises -> Tuple[String, String]:
+        try:
+            _ = db.one_column[UInt8](sql)
+        except e:
+            return (String(e), repr(e))
+        raise Error("expected an error: ", sql)
+
+    var text, full = message(db, "SELECT nope")
+    assert_equal(text, 'column "nope" does not exist at offset 7: nope')
+    assert_true(full.startswith("ZouError.prepare(PrepareError.sql_input("), full)
+    text = message(db, "SELECT 1/0")[0]
+    assert_equal(text, "Postgres Error (22012, division_by_zero): division by zero")
+    text, full = message(db, "SELECT 1 WHERE false")
+    assert_equal(text, "the query returned no rows")
+    assert_true("QueryReturnedNoRowsError" in full, full)
+    text = message(db, "SELECT 'x'")[0]
+    assert_equal(text, 'Column 0 ("?column?"): value is TEXT, expected INTEGER or NUMERIC')
+    text, full = message(db, "SELECT 300 AS n")
+    assert_equal(text, 'Column 0 ("n"): 300 is out of range for the requested type')
+    assert_true("out_of_range" in full, full)
+    text = message(db, " ")[0]
+    assert_equal(text, "the SQL contains no statement")
+
+    def fail(row: Row) raises -> Int:
+        raise Error("my own")
+
+    try:
+        _ = db.one_row("SELECT 1", fail)
+        raise Error("expected an error")
+    except e:
+        assert_equal(String(e), "my own")
 
 
 def main() raises:

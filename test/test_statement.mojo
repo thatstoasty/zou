@@ -68,9 +68,9 @@ def test_columns_are_known_before_running() raises:
     assert_equal(stmt.column_name(2), "n")
     assert_true(stmt.column_type(2) == DataType.numeric)
     assert_equal(stmt.column_oid(0), INT4_OID)
-    with assert_raises(contains="InvalidColumnNameError"):
+    with assert_raises(contains="has no column named"):
         _ = stmt.column_index("nope")
-    with assert_raises(contains="InvalidColumnIndexError"):
+    with assert_raises(contains="is out of range for a result"):
         _ = stmt.column_name(3)
     _ = stmt^
     var insert = db.prepare("INSERT INTO t VALUES (1)")
@@ -166,9 +166,9 @@ def test_statement_one_row_and_column() raises:
     assert_equal(stmt.one_row(_get_int, [1]), 1)
     assert_equal(stmt.one_column[Int]([5]), 1)
     assert_false(stmt.maybe_one_row(_get_int, [0]))
-    with assert_raises(contains="MoreThanOneRow"):
+    with assert_raises(contains="more than one row"):
         _ = stmt.one_row(_get_int, [2])
-    with assert_raises(contains="NoRows"):
+    with assert_raises(contains="returned no rows"):
         _ = stmt.one_column[Int]([0])
 
 
@@ -181,11 +181,11 @@ def test_row_access() raises:
         assert_equal(row.get[Int]("A"), 1)
         assert_equal(row.get[String]("b"), "x")
         assert_false(row.get[Optional[Int]]("c"))
-        with assert_raises(contains="InvalidColumnIndexError"):
+        with assert_raises(contains="is out of range for a result"):
             _ = row.get[Int](3)
-        with assert_raises(contains="InvalidColumnIndexError"):
+        with assert_raises(contains="is out of range for a result"):
             _ = row.get[Int](-1)
-        with assert_raises(contains="InvalidColumnNameError"):
+        with assert_raises(contains="has no column named"):
             _ = row.get[Int]("nope")
         with assert_raises(contains='Column 1 ("B")'):
             _ = row.get[Int](1)
@@ -194,13 +194,13 @@ def test_row_access() raises:
 def test_empty_and_multiple_statements() raises:
     var db = open_db()
     for sql in ["", ";", "-- nothing", "/* nothing */ ;"]:
-        with assert_raises(contains="NoStatement"):
+        with assert_raises(contains="no statement"):
             _ = db.prepare(String(sql))
-        with assert_raises(contains="NoStatement"):
+        with assert_raises(contains="no statement"):
             _ = db.execute(String(sql))
-    with assert_raises(contains="MultipleStatement"):
+    with assert_raises(contains="more than one statement"):
         _ = db.prepare("SELECT 1; SELECT 2")
-    with assert_raises(contains="MultipleStatement"):
+    with assert_raises(contains="more than one statement"):
         _ = db.execute("CREATE TABLE a (x int); CREATE TABLE b (x int)")
     assert_false(db.table_exists("a"))
     _ = db.prepare("SELECT 1; -- done")

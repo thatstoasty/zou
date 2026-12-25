@@ -70,7 +70,7 @@ def test_execute() raises:
 
 def test_execute_rejects_rows() raises:
     var db = open_db()
-    with assert_raises(contains="ExecuteReturnedResults"):
+    with assert_raises(contains="the statement returned rows"):
         _ = db.execute("SELECT 1")
 
 
@@ -78,7 +78,7 @@ def test_prepared_execute_with_returning_does_not_run() raises:
     var db = open_db()
     db.execute_batch("CREATE TABLE foo (x INTEGER)")
     var stmt = db.prepare("INSERT INTO foo VALUES (1) RETURNING x")
-    with assert_raises(contains="ExecuteReturnedResults"):
+    with assert_raises(contains="the statement returned rows"):
         _ = stmt.execute()
     _ = stmt^
     assert_equal(db.one_column[Int]("SELECT count(*) FROM foo"), 0)
@@ -155,9 +155,9 @@ def test_capturing_transform() raises:
 def test_one_row() raises:
     var db = _people()
     assert_equal(db.one_row("SELECT id FROM people WHERE name = 'Bob'", _get_int), 2)
-    with assert_raises(contains="NoRows"):
+    with assert_raises(contains="returned no rows"):
         _ = db.one_row("SELECT id FROM people WHERE id = 3", _get_int)
-    with assert_raises(contains="MoreThanOneRow"):
+    with assert_raises(contains="more than one row"):
         _ = db.one_row("SELECT id FROM people", _get_int)
 
 
@@ -171,7 +171,7 @@ def test_one_column() raises:
     var db = _people()
     assert_equal(db.one_column[String]("SELECT name FROM people WHERE id = $1", [1]), "Alice")
     assert_equal(db.one_column[Int]("INSERT INTO people VALUES (9, 'Eve') RETURNING id"), 9)
-    with assert_raises(contains="NoRows"):
+    with assert_raises(contains="returned no rows"):
         _ = db.one_column[Int]("SELECT id FROM people WHERE false")
 
 

@@ -2,7 +2,9 @@
 from std.memory import ArcPointer
 from zou.cache import StatementCache
 from zou.cancel import CancelHandle
+from zou.client import Client
 from zou.column import ColumnMetadata
+from zou.config import Config
 from zou.copy import CopyIn, CopyOut
 from zou.error import NoStatementError, PostgresError, PrepareError, SQLInputError, ZouError, _statement_error
 from zou.inner_connection import CopyFormat, InnerConnection, Parameter
@@ -15,7 +17,7 @@ from zou.pipeline import Pipeline
 from zou.placeholder import ParsedSql, PlaceholderStyle
 from zou.pool import _forget_one, _give_back, _PoolState
 from zou.raw_statement import RawStatement
-from zou.row import MappedRows, Row, RowTransformFn, TypedRows
+from zou.row import MappedRows, Row, Rows, RowTransformFn, TypedRows
 from zou.sqlstate import SqlState
 from zou.statement import Statement
 from zou.stream import DEFAULT_CHUNK_SIZE, RowStream
@@ -35,7 +37,7 @@ def _ignore_notice(notice: Notice):
     pass
 
 
-struct Connection(Movable):
+struct Connection(Client):
     """A connection to a Postgres server."""
 
     var db: InnerConnection
@@ -85,6 +87,21 @@ struct Connection(Movable):
         connection = Self(InnerConnection(conninfo^))
 
     @staticmethod
+    def open(config: Config) raises ZouError -> Self:
+        """Opens a new connection to a Postgres server.
+
+        Args:
+            config: The settings.
+
+        Returns:
+            The newly created connection.
+
+        Raises:
+            PostgresError: If connecting fails.
+        """
+        return Self.open(config.conninfo())
+
+    @staticmethod
     def start_open(var conninfo: String = "") raises PostgresError -> PendingConnection:
         """Starts to open a connection without waiting for the server. See `PendingConnection`.
 
@@ -100,6 +117,21 @@ struct Connection(Movable):
             PostgresError: If the connection string is invalid. Other errors are raised by the pending connection.
         """
         return PendingConnection(conninfo^)
+
+    @staticmethod
+    def start_open(config: Config) raises PostgresError -> PendingConnection:
+        """Starts to open a connection without waiting for the server. See `PendingConnection`.
+
+        Args:
+            config: The settings.
+
+        Returns:
+            The connection in the making.
+
+        Raises:
+            PostgresError: If the settings are invalid. Other errors are raised by the pending connection.
+        """
+        return PendingConnection(config.conninfo())
 
     def __init__(out self, var conn: InnerConnection):
         """Initialize a new connection with the given inner connection.
@@ -164,13 +196,30 @@ struct Connection(Movable):
     def is_closed(self) -> Bool:
         """Returns whether the connection to the server is known to be lost. `reset()` opens it again.
 
-        This doesn't ask the server: a lost connection is only noticed when something on it fails. Run `SELECT 1`
-        to find out for certain.
+        This doesn't ask the server: a lost connection is only noticed when something on it fails. Use
+        `is_valid()` to find out for certain.
 
         Returns:
             True if the connection can't be used.
         """
         return self.db.is_closed()
+
+    def is_valid(mut self, timeout: Optional[Float64] = 5.0) raises PostgresError -> Bool:
+        """Asks the server whether the connection still works, which takes a round trip.
+
+        `is_closed()` doesn't ask, so it only knows about a lost connection once something has failed. If the server
+        doesn't answer in time, the connection is given up: from then on it is closed, and `reset()` connects again.
+
+        Args:
+            timeout: How many seconds to wait, or None for as long as it takes.
+
+        Returns:
+            True if the server answered. Being in a transaction, even a failed one, makes no difference.
+
+        Raises:
+            PostgresError: If the connection is busy with a stream, COPY, pipeline or `PendingQuery`.
+        """
+        return self.db.is_valid(timeout)
 
     def reset(mut self) raises PostgresError:
         """Closes the connection to the server and opens a new one with the same options.
@@ -609,6 +658,70 @@ struct Connection(Movable):
         """
         var result = self.db.exec(String(*sql))
         self._changes = 0 if len(result.columns) > 0 else result.affected_rows()
+
+    def query[P: AnyType, //](mut self, var sql: String, params: P = ()) raises ZouError -> Rows:
+        """Runs a query and returns its rows. They are read in full before this returns.
+
+        This takes a single round trip. For a result that doesn't fit in memory, use `stream()`.
+
+        Parameters:
+            P: The type of the parameters to bind. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+
+        Args:
+            sql: The SQL query to execute.
+            params: The parameters to bind to the SQL query. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+
+        Returns:
+            The rows. They stay valid whatever happens to the connection. For other types, call `map()` or `as_type()`.
+
+        Raises:
+            PostgresError: If the server reports an error.
+            SQLInputError: If the server rejects the SQL and says where (e.g. a syntax error).
+        """
+        var stmt = self._unprepared(sql^)
+        return stmt.query(params)
+
+    def one_row[P: AnyType, //](mut self, var sql: String, params: P = ()) raises ZouError -> Row:
+        """Runs a query that returns exactly one row.
+
+        Parameters:
+            P: The type of the parameters to bind. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+
+        Args:
+            sql: The SQL query to execute.
+            params: The parameters to bind to the SQL query. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+
+        Returns:
+            The row. It stays valid whatever happens to the connection.
+
+        Raises:
+            PostgresError: If the server reports an error.
+            SQLInputError: If the server rejects the SQL and says where (e.g. a syntax error).
+            QueryReturnedNoRowsError: If the query returned no rows.
+            QueryReturnedMoreThanOneRowError: If the query returned more than one row.
+        """
+        var stmt = self._unprepared(sql^)
+        return stmt.one_row(params)
+
+    def maybe_one_row[P: AnyType, //](mut self, var sql: String, params: P = ()) raises ZouError -> Optional[Row]:
+        """Runs a query and returns its first row, if there is one.
+
+        Parameters:
+            P: The type of the parameters to bind. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+
+        Args:
+            sql: The SQL query to execute.
+            params: The parameters to bind to the SQL query. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+
+        Returns:
+            The row, or None if the query returned no rows.
+
+        Raises:
+            PostgresError: If the server reports an error.
+            SQLInputError: If the server rejects the SQL and says where (e.g. a syntax error).
+        """
+        var stmt = self._unprepared(sql^)
+        return stmt.maybe_one_row(params)
 
     def one_column[T: Movable, P: AnyType](mut self, var sql: String, params: P = ()) raises ZouError -> T:
         """Fetches a single column from the first row of the result set.

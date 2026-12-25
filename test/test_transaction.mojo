@@ -125,7 +125,7 @@ def test_commit_of_failed_transaction_raises() raises:
             tx.execute_batch("SELECT 1/0")
         with assert_raises(contains="25P02"):
             _ = tx.execute("INSERT INTO foo VALUES(2)")
-        with assert_raises(contains="TransactionRolledBack"):
+        with assert_raises(contains="the transaction was rolled back"):
             tx.commit()
     assert_true(db.is_autocommit())
     assert_current_sum(0, db)
@@ -181,11 +181,11 @@ def test_ignore_and_panic() raises:
         assert_current_sum(4, tx.conn[])
         var sp = tx.savepoint()
         sp.delete_behavior = DeleteBehavior.PANIC
-        with assert_raises(contains="SavepointClosedUnexpectedly"):
+        with assert_raises(contains="the savepoint was neither"):
             sp^.finish()
     var tx = db.transaction()
     tx.delete_behavior = DeleteBehavior.PANIC
-    with assert_raises(contains="TransactionClosedUnexpectedly"):
+    with assert_raises(contains="the transaction was neither"):
         tx^.finish()
 
 

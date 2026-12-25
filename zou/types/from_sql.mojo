@@ -41,6 +41,20 @@ union FromSQLError(Copyable, Writable):
     case other(Error)
     """An error case available for implementors of the [`FromSql`] trait."""
 
+    def write_to(self, mut writer: Some[Writer]):
+        """Writes the error message of the case, without naming it; `repr()` does.
+
+        Args:
+            writer: The writer to write to.
+        """
+        match self:
+            case .invalid_type(e):
+                e.write_to(writer)
+            case .out_of_range(number):
+                writer.write(number, " is out of range for the requested type")
+            case .other(e):
+                e.write_to(writer)
+
 
 trait FromSQL(Movable):
     """A trait for types that can be constructed from a SQL value."""

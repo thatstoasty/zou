@@ -1,5 +1,6 @@
 """Asking whether a server is there."""
 from std.ffi import c_char
+from zou.config import Config
 from zou.libpq.connection import PQpingParams
 from zou.libpq.types import PQPING_NO_RESPONSE, PQPING_OK, PQPING_REJECT
 
@@ -41,3 +42,15 @@ def ping(var conninfo: String = "") -> ServerStatus:
     if status == PQPING_NO_RESPONSE:
         return ServerStatus.no_response
     return ServerStatus.not_attempted
+
+
+def ping(config: Config) -> ServerStatus:
+    """Asks a server whether it accepts connections. This doesn't log in, so it needs no valid user or password.
+
+    Args:
+        config: The settings. Set `connect_timeout` to limit how long this waits.
+
+    Returns:
+        The server's status.
+    """
+    return ping(config.conninfo())

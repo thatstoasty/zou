@@ -18,6 +18,7 @@
 - **Pipelines**: Send many statements without waiting for each reply
 - **Server-Side Cursors**: Fetch rows in batches while running other statements
 - **Arrays**: `List` as a parameter, e.g. for `= ANY($1)`, and as a column
+- **Dates, Times, Intervals and UUIDs**: Types that hold every value Postgres does
 - **LISTEN / NOTIFY**: Exchange messages between connections
 - **Cancellation**: Stop a running statement
 - **Connection Pool**: Share connections between threads
@@ -26,9 +27,10 @@
 - **Transactions**: Isolation levels, read-only and deferrable transactions
 - **Savepoints**: Nested savepoints for fine-grained rollback control
 - **Notices**: Handle the server's notices and warnings
+- **Functions for Any Client**: Write a function once for connections, transactions and savepoints
 - **Structured Errors**: SQLSTATE codes, constraint names, and the offset of a mistake in your SQL
 
-What is planned but not there yet, such as date and time types, is in [FUTURE.md](FUTURE.md).
+What is planned but not there yet, such as JSON types, is in [FUTURE.md](FUTURE.md).
 
 ## Adding the `zou` package to your project
 
@@ -102,6 +104,20 @@ def main() raises:
     var by_keyword = Connection.open("host=localhost dbname=postgres")
 ```
 
+Don't put a connection string together from values that may contain spaces or quotes. `Config` quotes them, and printing it hides passwords:
+
+```mojo
+from zou import Config, Connection
+
+def main() raises:
+    var config = Config(dbname="postgres", application_name="it's mine", connect_timeout=5)
+    config.set("keepalives_idle", "30")  # Any other setting of libpq.
+    var db = Connection.open(config)
+    print(db.one_column[String]("SELECT current_setting('application_name')"))  # it's mine
+```
+
+`Connection.start_open()`, `ConnectionPool.open()` and `ping()` take one too.
+
 A connection closes itself after its last use; `db^.close()` closes it at a point you choose. To keep passwords out of your source, use `PGPASSWORD` or a [password file](https://www.postgresql.org/docs/current/libpq-pgpass.html).
 
 ### Creating Tables and Inserting Data
@@ -145,6 +161,25 @@ def main() raises:
         print("ID:", row.get[Int](0))
         print("Name:", row.get[String]("name"))
         print("Age:", row.get[Int](2))
+```
+
+For SQL that runs once, skip `prepare()`. That also saves a round trip:
+
+```mojo
+from zou import Connection
+
+def main() raises:
+    var db = Connection.open()
+    for row in db.query("SELECT n, n * n AS square FROM generate_series(1, $1) n", [3]):
+        print(row.get[Int]("n"), row.get[Int]("square"))
+
+    # Exactly one row, or an error.
+    var row = db.one_row("SELECT 1 AS id, 'Alice' AS name")
+    print(row.get[Int]("id"), row.get[String]("name"))
+
+    # The first row, or None.
+    if not db.maybe_one_row("SELECT 1 WHERE false"):
+        print("no such row")
 ```
 
 `query()` fetches every row into memory. Rows stay valid for as long as you keep them, even after the statement or connection is gone, and you can run other statements while iterating. For results too large for that, see [Streaming Large Results](#streaming-large-results).
@@ -387,6 +422,26 @@ def main() raises:
 
 `set_transaction_options()` changes the defaults for a connection. `Transaction` and `Savepoint` forward the common `Connection` methods; reach the others through `tx.conn[]`.
 
+A function that takes a `Client` works with a connection, a transaction and a savepoint, so its caller decides what is in one transaction:
+
+```mojo
+from zou import Client, Connection
+
+def add_user[C: Client](mut db: C, name: String) raises -> Int:
+    return db.one_column[Int]("INSERT INTO users (name) VALUES ($1) RETURNING id", (name,))
+
+def main() raises:
+    var db = Connection.open()
+    db.execute_batch("CREATE TEMPORARY TABLE users (id SERIAL, name TEXT)")
+    print(add_user(db, "Alice"))
+    with db.transaction() as tx:
+        print(add_user(tx, "Bob"))
+        print(add_user(tx, "Carol"))
+        tx.commit()
+```
+
+`Client` has the methods whose results don't borrow the connection: `execute`, `execute_batch`, `query`, `one_row`, `maybe_one_row`, `one_column`, `notify` and `changes`.
+
 After an error, Postgres refuses every further command in the transaction until it is rolled back. To carry on after an expected failure, run the risky part in a savepoint.
 
 ### Server-Side Cursors
@@ -482,6 +537,8 @@ def main() raises:
             case _:
                 print(e)
 ```
+
+Printing an error gives only its message, such as `the query returned no rows`. `repr(e)` also names the cases around it.
 
 Committing a transaction in which a statement failed raises `rolled_back`, because Postgres rolls it back instead and reports success.
 
@@ -635,7 +692,7 @@ Prepared statements work with PgBouncer 1.21 and later if its `max_prepared_stat
 
 ### Lost Connections
 
-`db.is_closed()` tells whether the connection is known to be lost, which is noticed when a statement on it fails. `db.reset()` connects again with the same options. The new session starts afresh: temporary tables, settings made with `SET`, and `LISTEN` are gone, and prepared statements too, except that cached ones are prepared again when needed.
+`db.is_closed()` tells whether the connection is known to be lost, which is noticed when a statement on it fails. `db.is_valid()` asks the server, by default for up to 5 seconds; if no answer comes in that time, the connection is given up. `db.reset()` connects again with the same options. The new session starts afresh: temporary tables, settings made with `SET`, and `LISTEN` are gone, and prepared statements too, except that cached ones are prepared again when needed.
 
 `ping("host=...")` returns whether a server accepts connections, without logging in.
 
@@ -673,7 +730,9 @@ To run SQL just once, prefer `execute`, `one_row`, `maybe_one_row` and `one_colu
 | `bytea` | `List[Byte]` |
 | `text`, `varchar`, `char` | `String` |
 | Arrays of built-in types | `List[T]` of any type in this table, `List[Optional[T]]` if elements can be NULL, `List[List[T]]` if it has two dimensions, or `String` |
-| Any other type (`uuid`, `date`, `timestamptz`, `jsonb`, ...) | `String`, as Postgres prints it |
+| `uuid` | `Uuid` |
+| `date`, `time`, `timestamp`, `timestamptz`, `interval` | `Date`, `Time`, `Timestamp`, `TimestampTz`, `Interval` |
+| Any other type (`jsonb`, `timetz`, `inet`, ...), and those in the two rows above | `String`, as Postgres prints it |
 | A nullable column | `Optional[T]` |
 
 Cast arrays of types made in the database, such as enums: `SELECT moods::text[]`. zou can't recognize them.
@@ -688,6 +747,7 @@ Cast arrays of types made in the database, such as enums: `SELECT moods::text[]`
 | `Float16`, `Float32`, `Float64` | Text that reads back as the same value |
 | `Bool` | `true` or `false` |
 | `String`, `StringLiteral`, `StringSpan` | Text. Also works for `uuid`, `date`, `jsonb` and other types with a text form |
+| `Uuid`, `Date`, `Time`, `Timestamp`, `TimestampTz`, `Interval` | Their text form |
 | `List[Byte]`, `Span[Byte]` | `bytea` |
 | `List`, `Array` or `Span` of any other type in this table | An array |
 | `None` | NULL |
@@ -725,6 +785,29 @@ def main() raises:
     print(db.one_column[Float64]("SELECT $1::point <-> '(0,0)'::point", (Point(3, 4),)))
 ```
 
+### Dates, Times, Intervals and UUIDs
+
+```mojo
+from zou import Connection, Date, Interval, Time, TimestampTz, Uuid
+
+def main() raises:
+    var db = Connection.open()
+    db.execute_batch("CREATE TEMPORARY TABLE events (id UUID DEFAULT gen_random_uuid(), at TIMESTAMPTZ)")
+    var at = TimestampTz(Date(2024, 1, 31), Time(9, 30))  # In UTC
+    var id = db.one_column[Uuid]("INSERT INTO events (at) VALUES ($1) RETURNING id", (at,))
+
+    var later = db.one_column[TimestampTz](
+        "SELECT at + $1 FROM events WHERE id = $2", (Interval(months=1, days=-1), id)
+    )
+    print(later)  # 2024-02-28 09:30:00+00
+    print(later.date().year(), later.time().hour(), later.to_unix())
+```
+
+- `Timestamp` has no time zone, and `TimestampTz` is a moment in UTC, whatever the session's `TimeZone` is. Reading one as the other raises. Writing doesn't, because Postgres converts them: a `TimestampTz` in a `timestamp` column becomes the date and time in UTC, and a `Timestamp` in a `timestamptz` column is taken to be in the session's time zone.
+- `infinity`, years BC and years after 9999 all work. As in Postgres, the year -1 is 1 BC. Check `is_finite()` before asking an infinite value for its parts, which raises.
+- Two `Interval`s are equal if their months, days and microseconds are. Postgres also takes 1 month for equal to 30 days.
+- Reading needs the default settings of `DateStyle` (`ISO`) and `IntervalStyle` (`postgres`), and raises with others. Writing works with all of them.
+
 ### Parameter Binding (Params)
 
 | Mojo Type | Binding Style | Can mix types? |
@@ -747,6 +830,7 @@ Change the imports from `slight` to `zou`, and `Connection.open_in_memory()` to 
 | `execute_batch` that fails halfway | Earlier statements stay | Everything in the batch is undone |
 | `execute` on SQL that returns rows | Raises before running it | The same for a prepared statement. `Connection.execute` raises afterwards, so the statement has taken effect |
 | Reading rows | Steps through them; a row is only valid until the next one | `query()` fetches all at once; rows stay valid. `stream()` reads them bit by bit, like slight, but keeps the connection busy |
+| `query()`, and `one_row()` without a function | Only on a statement; `one_row()` needs a function | Also on a connection, transaction and savepoint; `one_row()` can return the `Row` |
 | `Row` in signatures | `Row[conn, stmt]` | `Row` |
 | Errors | `SlightError`, `SqliteResult`, `sqlite_error()` | `ZouError`, `SqlState`, `postgres_error()` |
 | Stopping a statement | `db.interrupt()` | `db.cancel_handle().cancel()` |

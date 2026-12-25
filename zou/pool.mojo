@@ -1,6 +1,7 @@
 """Sharing connections between threads."""
 from std.ffi import c_int, external_call
 from std.memory import ArcPointer
+from zou.config import Config
 from zou.connection import Connection
 from zou.error import PostgresError, ZouError
 from zou.libpq.connection import PQgetCurrentTimeUSec
@@ -221,6 +222,23 @@ struct ConnectionPool(ImplicitlyCopyable):
         var pool = Self(ArcPointer(_PoolState(conninfo^, size, discard_all)))
         _ = pool.connection()
         return pool^
+
+    @staticmethod
+    def open(config: Config, *, size: Int = 10, discard_all: Bool = False) raises ZouError -> Self:
+        """Creates a pool and opens its first connection. The others are opened when they are needed.
+
+        Args:
+            config: The settings of the connections.
+            size: The maximum number of connections.
+            discard_all: Whether to run `DISCARD ALL` on a connection that comes back.
+
+        Returns:
+            The pool.
+
+        Raises:
+            PostgresError: If connecting fails, or `size` is less than 1.
+        """
+        return Self.open(config.conninfo(), size=size, discard_all=discard_all)
 
     def connection(self, timeout: Optional[Float64] = 30.0) raises ZouError -> Connection:
         """Takes a connection out of the pool, opening one if none is idle.

@@ -1,4 +1,5 @@
 """Transactions and savepoints."""
+from zou.client import Client
 from zou.connection import Connection
 from zou.copy import CopyIn, CopyOut
 from zou.cursor import Cursor
@@ -7,7 +8,7 @@ from zou.large_object import LargeObject
 from zou.libpq.types import Oid
 from zou.pending import PendingQuery
 from zou.pipeline import Pipeline
-from zou.row import MappedRows, RowTransformFn, TypedRows
+from zou.row import MappedRows, Row, Rows, RowTransformFn, TypedRows
 from zou.sqlstate import SqlState
 from zou.statement import Statement
 from zou.stream import DEFAULT_CHUNK_SIZE, RowStream
@@ -127,17 +128,29 @@ struct TransactionRolledBackError(Copyable, Writable):
     The server answers such a `COMMIT` by rolling back, and does not report that as an error.
     """
 
-    pass
+    def write_to(self, mut writer: Some[Writer]):
+        """Writes the error message.
+
+        Args:
+            writer: The writer to write to.
+        """
+        writer.write("the transaction was rolled back, because a statement in it had failed")
 
 
 @fieldwise_init
 struct TransactionClosedUnexpectedlyError(Copyable, Writable):
     """Error when a `Transaction` with the `PANIC` drop behavior is finished without being committed or rolled back."""
 
-    pass
+    def write_to(self, mut writer: Some[Writer]):
+        """Writes the error message.
+
+        Args:
+            writer: The writer to write to.
+        """
+        writer.write("the transaction was neither committed nor rolled back")
 
 
-struct Transaction[conn_origin: MutOrigin](Movable):
+struct Transaction[conn_origin: MutOrigin](Client):
     """Represents a transaction on a database connection.
 
     Parameters:
@@ -255,10 +268,13 @@ struct Transaction[conn_origin: MutOrigin](Movable):
         """
         return self.conn[].execute(sql^, params)
 
-    def execute_batch(self, sql: Some[Writable]) raises PostgresError:
+    def execute_batch[*Ts: Writable](self, *sql: *Ts) raises PostgresError:
         """Executes a batch of SQL statements on the underlying connection.
 
         Thin forwarding method to `Connection.execute_batch`.
+
+        Parameters:
+            Ts: The types of the SQL pieces, which are written together into one string.
 
         Args:
             sql: The batch of SQL statements to execute.
@@ -266,7 +282,7 @@ struct Transaction[conn_origin: MutOrigin](Movable):
         Raises:
             Error: If the underlying Postgres call fails.
         """
-        self.conn[].execute_batch(sql)
+        self.conn[].execute_batch(String(*sql))
 
     def prepare(mut self, sql: String) raises ZouError -> Statement[origin_of(self, self.conn[])]:
         """Prepares a SQL statement for execution. See `Connection.prepare`.
@@ -470,6 +486,65 @@ struct Transaction[conn_origin: MutOrigin](Movable):
             Error: If the query fails.
         """
         return self.conn[].maybe_one_row(sql^, transform^, params)
+
+    def query[P: AnyType, //](self, var sql: String, params: P = ()) raises ZouError -> Rows:
+        """Runs a query and returns its rows. See `Connection.query`.
+
+        Parameters:
+            P: The type of the parameters to bind. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+
+        Args:
+            sql: The SQL query to execute.
+            params: The parameters to bind to the SQL query. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+
+        Returns:
+            The rows. They stay valid whatever happens to the connection. For other types, call `map()` or `as_type()`.
+
+        Raises:
+            PostgresError: If the server reports an error.
+            SQLInputError: If the server rejects the SQL and says where (e.g. a syntax error).
+        """
+        return self.conn[].query(sql^, params)
+
+    def one_row[P: AnyType, //](self, var sql: String, params: P = ()) raises ZouError -> Row:
+        """Runs a query that returns exactly one row.
+
+        Parameters:
+            P: The type of the parameters to bind. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+
+        Args:
+            sql: The SQL query to execute.
+            params: The parameters to bind to the SQL query. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+
+        Returns:
+            The row. It stays valid whatever happens to the connection.
+
+        Raises:
+            PostgresError: If the server reports an error.
+            SQLInputError: If the server rejects the SQL and says where (e.g. a syntax error).
+            QueryReturnedNoRowsError: If the query returned no rows.
+            QueryReturnedMoreThanOneRowError: If the query returned more than one row.
+        """
+        return self.conn[].one_row(sql^, params)
+
+    def maybe_one_row[P: AnyType, //](self, var sql: String, params: P = ()) raises ZouError -> Optional[Row]:
+        """Runs a query and returns its first row, if there is one.
+
+        Parameters:
+            P: The type of the parameters to bind. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+
+        Args:
+            sql: The SQL query to execute.
+            params: The parameters to bind to the SQL query. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+
+        Returns:
+            The row, or None if the query returned no rows.
+
+        Raises:
+            PostgresError: If the server reports an error.
+            SQLInputError: If the server rejects the SQL and says where (e.g. a syntax error).
+        """
+        return self.conn[].maybe_one_row(sql^, params)
 
     def one_column[T: Movable, P: AnyType](self, var sql: String, params: P = ()) raises ZouError -> T:
         """Fetches a single column from the first row of the result set, using the underlying connection.
@@ -705,10 +780,16 @@ struct Transaction[conn_origin: MutOrigin](Movable):
 struct SavepointClosedUnexpectedlyError(Copyable, Writable):
     """Error when a `Savepoint` with the `PANIC` drop behavior is finished without being committed or rolled back."""
 
-    pass
+    def write_to(self, mut writer: Some[Writer]):
+        """Writes the error message.
+
+        Args:
+            writer: The writer to write to.
+        """
+        writer.write("the savepoint was neither committed nor rolled back")
 
 
-struct Savepoint[conn_origin: MutOrigin](Movable):
+struct Savepoint[conn_origin: MutOrigin](Client):
     """Represents a savepoint on a database connection.
 
     Parameters:
@@ -836,10 +917,13 @@ struct Savepoint[conn_origin: MutOrigin](Movable):
         """
         return self.conn[].execute(sql^, params)
 
-    def execute_batch(self, sql: Some[Writable]) raises PostgresError:
+    def execute_batch[*Ts: Writable](self, *sql: *Ts) raises PostgresError:
         """Executes a batch of SQL statements on the underlying connection.
 
         Thin forwarding method to `Connection.execute_batch`.
+
+        Parameters:
+            Ts: The types of the SQL pieces, which are written together into one string.
 
         Args:
             sql: The batch of SQL statements to execute.
@@ -847,7 +931,7 @@ struct Savepoint[conn_origin: MutOrigin](Movable):
         Raises:
             PostgresError: If the underlying Postgres call fails.
         """
-        self.conn[].execute_batch(sql)
+        self.conn[].execute_batch(String(*sql))
 
     def prepare(mut self, sql: String) raises ZouError -> Statement[origin_of(self, self.conn[])]:
         """Prepares a SQL statement for execution. See `Connection.prepare`.
@@ -1051,6 +1135,65 @@ struct Savepoint[conn_origin: MutOrigin](Movable):
             Error: If the query fails.
         """
         return self.conn[].maybe_one_row(sql^, transform^, params)
+
+    def query[P: AnyType, //](self, var sql: String, params: P = ()) raises ZouError -> Rows:
+        """Runs a query and returns its rows. See `Connection.query`.
+
+        Parameters:
+            P: The type of the parameters to bind. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+
+        Args:
+            sql: The SQL query to execute.
+            params: The parameters to bind to the SQL query. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+
+        Returns:
+            The rows. They stay valid whatever happens to the connection. For other types, call `map()` or `as_type()`.
+
+        Raises:
+            PostgresError: If the server reports an error.
+            SQLInputError: If the server rejects the SQL and says where (e.g. a syntax error).
+        """
+        return self.conn[].query(sql^, params)
+
+    def one_row[P: AnyType, //](self, var sql: String, params: P = ()) raises ZouError -> Row:
+        """Runs a query that returns exactly one row.
+
+        Parameters:
+            P: The type of the parameters to bind. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+
+        Args:
+            sql: The SQL query to execute.
+            params: The parameters to bind to the SQL query. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+
+        Returns:
+            The row. It stays valid whatever happens to the connection.
+
+        Raises:
+            PostgresError: If the server reports an error.
+            SQLInputError: If the server rejects the SQL and says where (e.g. a syntax error).
+            QueryReturnedNoRowsError: If the query returned no rows.
+            QueryReturnedMoreThanOneRowError: If the query returned more than one row.
+        """
+        return self.conn[].one_row(sql^, params)
+
+    def maybe_one_row[P: AnyType, //](self, var sql: String, params: P = ()) raises ZouError -> Optional[Row]:
+        """Runs a query and returns its first row, if there is one.
+
+        Parameters:
+            P: The type of the parameters to bind. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+
+        Args:
+            sql: The SQL query to execute.
+            params: The parameters to bind to the SQL query. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+
+        Returns:
+            The row, or None if the query returned no rows.
+
+        Raises:
+            PostgresError: If the server reports an error.
+            SQLInputError: If the server rejects the SQL and says where (e.g. a syntax error).
+        """
+        return self.conn[].maybe_one_row(sql^, params)
 
     def one_column[T: Movable, P: AnyType](self, var sql: String, params: P = ()) raises ZouError -> T:
         """Fetches a single column from the first row of the result set, using the underlying connection.

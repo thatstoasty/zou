@@ -49,7 +49,7 @@ zou/result.mojo             `RawResult`: owns a PGresult; decodes values by colu
 zou/inner_connection.mojo   `InnerConnection`: owns the PGconn
 zou/raw_statement.mojo      `RawStatement`: SQL, parameters, and the server-side statement's name
         ↓
-zou/{cancel,connection,copy,cursor,large_object,pending,pipeline,pool,statement,row,stream,transaction}.mojo   public API
+zou/{cancel,client,config,connection,copy,cursor,large_object,pending,pipeline,pool,statement,row,stream,transaction}.mojo   public API
 ```
 
 To add a libpq function: its field and loading in `handle.mojo`, a wrapper in the matching `zou/libpq/*.mojo` with both branches (`external_call` if `LIBPQ_LINK_STATIC`, otherwise `libpq()`), then a safe method on `InnerConnection`, then the public method.
@@ -72,8 +72,12 @@ To add a libpq function: its field and loading in `handle.mojo`, a wrapper in th
 - **A `PendingQuery` puts the connection into nonblocking mode** until it is idle again (`_close_pending`). It is only ready after the NULL that follows the result, because the commit can still fail.
 - **Large objects use the server's SQL functions**, not libpq's `lo_*`, which lose the SQLSTATE. A `LargeObject` has no destructor that closes it: closing one that a savepoint's rollback has closed would abort the transaction.
 - **Arrays are a case of their own** in `ValueRef` and `DataType`, so that nested arrays differ from text that looks like one. Only built-in array types are recognized: other OIDs depend on the database.
+- **Dates, times, intervals and uuids are read from `ValueRef.text`**, without `DataType` cases, so that reading them as `String` keeps working. Their structs hold what Postgres stores. `timestamp` and `timestamptz` are told apart by the offset. Text in another `DateStyle` or `IntervalStyle` raises: zou doesn't set them, which would cost a round trip and which users could undo. `Interval` is sent with a sign on every part, because `sql_standard` applies a leading minus to all parts without one.
 - **Parameters and COPY share `_append_value`** (`zou/types/encode.mojo`), so that a value is written the same way in both.
 
+- **`Client` only has methods whose result doesn't borrow the connection.** The others return a different type in each struct, because of their origins. A method added to all three structs belongs in it too.
+- **`is_valid()` shuts the socket down after a timeout**, because a late answer would be taken for the next statement's. `PQfinish` can't be used: the connection must stay usable for `reset()`.
+- **Error unions print only their inner message**, and `repr()` the nesting, which is the derived one. A new case needs a branch in `write_to`.
 - **psycopg placeholders are opt-in per connection**, because `%` is also the modulo operator. The style is part of the statement cache's key. `ParsedSql.error` holds mistakes in them; `Connection` raises it before sending anything.
 
 ### Resource ownership

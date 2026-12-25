@@ -23,10 +23,7 @@ struct InvalidColumnIndexError(Copyable, Writable):
         Args:
             writer: A mutable reference to a Writer where the error message will be written.
         """
-        writer.write(
-            t"InvalidColumnIndexError: column index {self.index} is out of range for a result with"
-            t" {self.column_count} column(s)."
-        )
+        writer.write(t"column index {self.index} is out of range for a result with {self.column_count} column(s)")
 
 
 @fieldwise_init
@@ -42,7 +39,7 @@ struct InvalidColumnNameError(Copyable, Writable):
         Args:
             writer: A mutable reference to a Writer where the error message will be written.
         """
-        writer.write(t"InvalidColumnNameError: Name provided does not match any column. Column name: {self.column}")
+        writer.write(t"the result has no column named '{self.column}'")
 
 
 def _eq_ignore_ascii_case(a: ImmSpan[Byte, _], b: ImmSpan[Byte, _]) -> Bool:
@@ -138,6 +135,14 @@ struct RowTransformError(Copyable, Writable):
 
     var error: Error
     """The underlying error that caused the transformation to fail."""
+
+    def write_to(self, mut writer: Some[Writer]):
+        """Writes the message of the error that the function raised.
+
+        Args:
+            writer: The writer to write to.
+        """
+        writer.write(self.error)
 
 
 comptime RowTransformFn[T: Movable] = def(Row) raises -> T

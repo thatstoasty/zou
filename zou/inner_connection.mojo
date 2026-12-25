@@ -1,5 +1,5 @@
 """Owner of the libpq connection. Not meant for library consumers; use `Connection`."""
-from std.ffi import ErrNo, c_char, c_int, get_errno
+from std.ffi import ErrNo, c_char, c_int, external_call, get_errno
 from zou.enums import DataType
 from zou.error import PostgresError
 from zou.libpq.connection import (
@@ -76,6 +76,7 @@ from zou.util import _c_string
 comptime _CStringOrNull = Optional[ImmExternalPointer[c_char]]
 comptime _TEXT_FORMAT: c_int = 0
 comptime _BINARY_FORMAT: c_int = 1
+comptime _SHUT_RDWR: c_int = 2
 
 
 struct Parameter(Copyable):
@@ -212,6 +213,49 @@ struct InnerConnection(not Deinitable else "InnerConnection must be explicitly d
         # The first call can read a farewell message, and only the second one sees the end after it.
         return PQconsumeInput(self._ptr) == 1 and PQconsumeInput(self._ptr) == 1 and not self.is_closed()
 
+    def is_valid(mut self, timeout: Optional[Float64]) raises PostgresError -> Bool:
+        """Waits for the server to answer an empty statement. If it doesn't, the connection is given up.
+
+        Args:
+            timeout: How many seconds to wait, or None for as long as it takes.
+
+        Returns:
+            True if the server answered.
+
+        Raises:
+            PostgresError: If the connection is busy, or waiting fails.
+        """
+        self.check_idle()
+        # Reading first notices a connection that the server has closed.
+        if not self.check_alive():
+            return False
+        try:
+            self._send_params("", [])
+        except:
+            return False
+        var deadline = _deadline(timeout)
+        while not self.is_closed():
+            if PQconsumeInput(self._ptr) == 1 and PQisBusy(self._ptr) == 0:
+                # The answer is there, so this doesn't wait for long.
+                self.discard_results()
+                return not self.is_closed()
+            if not self._wait_readable(deadline):
+                # An answer that comes later would be taken for the next statement's, so it must not arrive.
+                _ = external_call["shutdown", c_int](PQsocket(self._ptr), _SHUT_RDWR)
+                _ = self.check_alive()
+        return False
+
+    def _wait_readable(self, deadline: Int64) raises PostgresError -> Bool:
+        """Waits for the server to send something. Returns False if the time ran out."""
+        while True:
+            var ready = PQsocketPoll(PQsocket(self._ptr), 1, 0, deadline)
+            if ready >= 0:
+                return ready > 0
+            var errno = get_errno()
+            # A signal, which doesn't concern this.
+            if errno != ErrNo.EINTR:
+                raise PostgresError(String("waiting for the server failed: ", errno))
+
     def _set_nonblocking(mut self, value: Bool):
         if self._nonblocking != value:
             self._nonblocking = value
@@ -292,11 +336,7 @@ struct InnerConnection(not Deinitable else "InnerConnection must be explicitly d
             PostgresError: If the connection is lost or busy.
         """
         self.check_idle()
-        var deadline = Int64(-1)  # Never.
-        if timeout:
-            # A century is as good as forever, and doesn't overflow.
-            var seconds = min(max(timeout.value(), 0.0), 3.2e9)
-            deadline = PQgetCurrentTimeUSec() + Int64(seconds * 1e6)
+        var deadline = _deadline(timeout)
         var received = List[Notification]()
         while True:
             var ok = PQconsumeInput(self._ptr) == 1
@@ -307,14 +347,8 @@ struct InnerConnection(not Deinitable else "InnerConnection must be explicitly d
                 return received^
             if not ok:
                 raise PostgresError.from_connection(self._ptr)
-            var ready = PQsocketPoll(PQsocket(self._ptr), 1, 0, deadline)
-            if ready == 0:
+            if not self._wait_readable(deadline):
                 return received^
-            if ready < 0:
-                var errno = get_errno()
-                # A signal, which doesn't concern this.
-                if errno != ErrNo.EINTR:
-                    raise PostgresError(String("waiting for the server failed: ", errno))
 
     def set_notice_handler(mut self, var handler: Optional[NoticeHandler]):
         """Replaces the function that receives notices.
@@ -980,6 +1014,14 @@ struct InnerConnection(not Deinitable else "InnerConnection must be explicitly d
         var error = PostgresError.from_result(ptr)
         PQclear(ptr)
         raise error^
+
+
+def _deadline(timeout: Optional[Float64]) -> Int64:
+    """Returns when a wait that starts now ends, for `PQsocketPoll`."""
+    guard case .some(seconds) = timeout else:
+        return -1  # Never.
+    # A century is as good as forever, and doesn't overflow.
+    return PQgetCurrentTimeUSec() + Int64(min(max(seconds, 0.0), 3.2e9) * 1e6)
 
 
 def _connect(var conninfo: String, *, wait: Bool) raises PostgresError -> MutExternalPointer[PGconn]:

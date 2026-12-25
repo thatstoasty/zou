@@ -14,20 +14,23 @@ Features left out of the first version, written so that Claude (or anyone) can t
 
 | ID | Feature | Size | Priority | Depends on |
 |---|---|---|---|---|
-| [types-datetime-uuid-json](#types-datetime-uuid-json) | Date, time, uuid and json types | M | High | |
+| [types-json](#types-json) | `json` and `jsonb` with EmberJson | S | Medium | |
 
 ---
 
-## types-datetime-uuid-json
+## types-json
 
-- **Goal**: read and write `date`, `time`, `timestamp`, `timestamptz`, `interval`, `uuid`, `json` and `jsonb` as something better than `String`.
-- **API**: **Decide** which Mojo types to use: new structs in `zou/types/`, or a third-party package. `FromSQL`/`ToSQL` extensions are enough to plug them in.
+- **Goal**: read and write `json` and `jsonb` as an EmberJson `Value` or a struct, instead of a `String`.
+- **API**: `Json[T]`, a struct with a `value: T` field that conforms to `FromSQL` and `ToSQL` with `emberjson.from_json[T]` and `to_json`. A prototype of it worked with structs, `emberjson.Value` and arrays of `Json[Value]`.
 - **libpq**: none.
-- **Touches**: `zou/oid.mojo`, `zou/enums.mojo`, `zou/types/`.
+- **Touches**: a new package, or a new module and `pixi.toml`.
+- **Decide**: where it lives. A module inside zou makes EmberJson a dependency for everyone: once zou is precompiled, `from zou import Connection` fails without it. A separate `zou_json` package in this repository avoids that, and worked precompiled. EmberJson 0.5.3 also requires exactly Mojo 1.3.0, so zou could only move to a new Mojo after it.
 - **Pitfalls**:
-  - The text form depends on the `DateStyle` and `IntervalStyle` settings. Either parse only ISO and set it when connecting, or raise on anything else.
-  - `timestamptz` is printed in the session's `TimeZone` with an offset that can include minutes and seconds.
-  - Timestamps can be `infinity`, `-infinity` or BC; years can exceed 9999.
+  - Extensions don't work here: with Mojo 1.3.0, making `emberjson.Value` conform to `FromSQL` in an `__extension` doesn't compile. Hence the wrapper.
+  - EmberJson reads numbers that don't fit in 64-bit integers as `Float64`, which rounds them, and raises for `1e400`. `jsonb` has arbitrary precision.
+  - It raises for duplicate keys, which `json` allows.
+  - A struct with fields that have a destructor, such as `String`, must be `Defaultable`.
+  - JSON `null` is not SQL NULL, which needs `Optional[Json[T]]`.
   - `json` keeps the text exactly; `jsonb` normalizes it.
   - Reading these as `String` works today and must keep working.
-- **Tests**: round trips, the edge cases above, and a session with a different time zone.
+- **Tests**: round trips, the edge cases above, and the precompiled package.

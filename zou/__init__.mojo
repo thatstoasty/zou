@@ -4,7 +4,9 @@
 from std.prelude import SIMD, Array, Bool, Dict, Int, List, NoneType, Optional, Span, String, StringSpan, Tuple, UInt
 from zou.bind import BindIndex
 from zou.cancel import CancelHandle
+from zou.client import Client
 from zou.column import ColumnMetadata, ColumnSource
+from zou.config import Config
 from zou.connection import Connection
 from zou.copy import CopyIn, CopyOut, CopyRow
 from zou.cursor import Cursor
@@ -25,8 +27,11 @@ from zou.sqlstate import SqlState
 from zou.statement import Statement
 from zou.stream import RowStream
 from zou.transaction import DeleteBehavior, IsolationLevel, Savepoint, Transaction, TransactionOptions, TransactionState
+from zou.types.datetime import Date, Time, Timestamp, TimestampTz
 from zou.types.from_sql import FromSQL
+from zou.types.interval import Interval
 from zou.types.to_sql import ToSQL
+from zou.types.uuid import Uuid
 from zou.types.value import Value
 from zou.types.value_ref import ValueRef
 from zou.version import version, version_number

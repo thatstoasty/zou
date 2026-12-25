@@ -1,7 +1,9 @@
 from db import open_db
 from harness import run_suite
 from std import os
+from std.ffi import c_int, external_call
 from std.memory import ArcPointer
+from std.sys import CompilationTarget
 from std.testing import TestSuite, assert_equal, assert_false, assert_raises, assert_true
 from zou.connection import Connection
 
@@ -102,6 +104,55 @@ def test_cancel_a_stream() raises:
             _ = rows.next()
             handle.cancel()
     assert_equal(db.one_column[Int]("SELECT 1"), 1)
+
+
+def test_is_valid() raises:
+    var db = open_db()
+    assert_true(db.is_valid())
+    assert_true(db.is_valid(None))
+    assert_equal(db.one_column[Int]("SELECT 1"), 1)
+
+    # In a transaction, even a failed one.
+    db.execute_batch("BEGIN")
+    assert_true(db.is_valid())
+    with assert_raises(contains="division by zero"):
+        db.execute_batch("SELECT 1/0")
+    assert_true(db.is_valid())
+    db.execute_batch("ROLLBACK")
+
+    var pointer = Pointer(to=db)
+    var stream = db.stream("SELECT generate_series(1, 1000)", chunk_size=10)
+    _ = stream.next()
+    with assert_raises(contains="busy"):
+        _ = pointer[].is_valid()
+    _ = stream^
+
+    _kill(db)
+    assert_false(db.is_closed())
+    assert_false(db.is_valid())
+    assert_true(db.is_closed())
+    assert_false(db.is_valid())
+    db.reset()
+    assert_true(db.is_valid())
+
+
+def test_is_valid_gives_up() raises:
+    if os.getenv("ZOU_TEST_DATABASE_URL"):
+        return  # The server process may be on another machine.
+    var db = open_db()
+    var pid = c_int(db.one_column[Int]("SELECT pg_backend_pid()"))
+    comptime SIGSTOP: c_int = 17 if CompilationTarget.is_macos() else 19
+    comptime SIGCONT: c_int = 19 if CompilationTarget.is_macos() else 18
+    # A server process that is stopped doesn't answer.
+    assert_equal(external_call["kill", c_int](pid, SIGSTOP), 0)
+    var is_valid = db.is_valid(0.05)
+    _ = external_call["kill", c_int](pid, SIGCONT)
+    assert_false(is_valid)
+    assert_true(db.is_closed())
+    with assert_raises():
+        _ = db.one_column[Int]("SELECT 1")
+    db.reset()
+    assert_equal(db.one_column[Int]("SELECT 2"), 2)
 
 
 def main() raises:

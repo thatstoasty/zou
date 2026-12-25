@@ -12,6 +12,18 @@ union ToSQLError(Copyable, Writable):
     case error(Error)
     """The underlying error explaining why the value could not be converted."""
 
+    def write_to(self, mut writer: Some[Writer]):
+        """Writes the error message of the case, without naming it; `repr()` does.
+
+        Args:
+            writer: The writer to write to.
+        """
+        match self:
+            case .nul_byte():
+                writer.write("text can't contain a NUL byte: use a `List[Byte]` and `bytea`")
+            case .error(e):
+                e.write_to(writer)
+
 
 union ToSQLOutput[ref_origin: ImmOrigin](Movable):
     """What a `ToSQL` implementation returns: either a borrow or an owned value.

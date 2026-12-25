@@ -74,9 +74,9 @@ def test_error_in_sql() raises:
     # The mistake is raised by `stream()` itself, with its position.
     with assert_raises(contains="at offset 16"):
         _ = db.stream("SELECT :a::int, nope", {":a": 1})
-    with assert_raises(contains="MultipleStatementError"):
+    with assert_raises(contains="more than one statement"):
         _ = db.stream("SELECT 1; SELECT 2")
-    with assert_raises(contains="NoStatementError"):
+    with assert_raises(contains="no statement"):
         _ = db.stream("-- nothing")
     with assert_raises(contains="Invalid parameter count"):
         _ = db.stream(SERIES)

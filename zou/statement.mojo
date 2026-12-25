@@ -623,6 +623,50 @@ struct Statement[conn: MutOrigin](Movable):
             return True
         return False
 
+    def one_row[P: AnyType, //](mut self, params: P = ()) raises ZouError -> Row:
+        """Runs the statement as a query that returns exactly one row.
+
+        Parameters:
+            P: The type of the parameters to bind. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+
+        Args:
+            params: The parameters to bind to the SQL query. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+
+        Returns:
+            The row, which doesn't borrow the statement.
+
+        Raises:
+            QueryReturnedNoRowsError: Query returned no rows.
+            QueryReturnedMoreThanOneRowError: Query returned more than one row.
+            PostgresError: If the server reports an error.
+            InvalidParameterCountError: If the number of parameters given doesn't match the statement.
+        """
+        var rows = self.query(params)
+        guard case .some(row) = rows.next() else:
+            raise QueryReturnedNoRowsError()
+        if rows.next():
+            raise QueryReturnedMoreThanOneRowError()
+        return row
+
+    def maybe_one_row[P: AnyType, //](mut self, params: P = ()) raises ZouError -> Optional[Row]:
+        """Runs the statement as a query and returns its first row, if there is one.
+
+        Parameters:
+            P: The type of the parameters to bind. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+
+        Args:
+            params: The parameters to bind to the SQL query. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
+
+        Returns:
+            The row, which doesn't borrow the statement, or None if the query returned no rows.
+
+        Raises:
+            PostgresError: If the server reports an error.
+            InvalidParameterCountError: If the number of parameters given doesn't match the statement.
+        """
+        var rows = self.query(params)
+        return rows.next()
+
     def one_row[
         T: Movable & Deinitable, F: RowTransformFn[T], P: AnyType, //
     ](mut self, var transform: F, params: P = ()) raises ZouError -> T:

@@ -190,13 +190,13 @@ def test_rows_that_are_refused() raises:
             copy.write_row((2,))
         with assert_raises(contains="got 3, expected 2"):
             copy.write_row((2, "x", 3))
-        with assert_raises(contains="nul_byte"):
+        with assert_raises(contains="NUL byte"):
             copy.write_row((2, "a\0b"))
         copy.write_row((3, "y"))
     assert_equal(_count(db), 2)
 
     # Left alone, the error leaves the block and nothing is loaded.
-    with assert_raises(contains="nul_byte"):
+    with assert_raises(contains="NUL byte"):
         with db.copy_in("COPY t FROM STDIN") as copy:
             copy.write_row((4, "z"))
             copy.write_row((5, "a\0b"))
@@ -243,9 +243,9 @@ def test_wrong_statements() raises:
         _ = db.copy_in("DELETE FROM t")
     with assert_raises(contains="only run COPY"):
         _ = db.copy_out("/* COPY */ -- COPY\n DELETE FROM t")
-    with assert_raises(contains="MultipleStatementError"):
+    with assert_raises(contains="more than one statement"):
         _ = db.copy_in("COPY t FROM STDIN; DELETE FROM t")
-    with assert_raises(contains="NoStatementError"):
+    with assert_raises(contains="no statement"):
         _ = db.copy_in("")
     with assert_raises(contains="it is not a COPY FROM STDIN"):
         _ = db.copy_in("COPY t TO '/dev/null'")

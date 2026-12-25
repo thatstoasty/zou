@@ -55,9 +55,9 @@ def test_numeric() raises:
         _ = db.one_column[Int]("SELECT 1.5::numeric")
     with assert_raises(contains="not a whole number"):
         _ = db.one_column[Int]("SELECT 'NaN'::numeric")
-    with assert_raises(contains="out_of_range"):
+    with assert_raises(contains="is out of range"):
         _ = db.one_column[Int]("SELECT 9223372036854775808::numeric")
-    with assert_raises(contains="out_of_range"):
+    with assert_raises(contains="is out of range"):
         _ = db.one_column[Int]("SELECT 1e100::numeric")
 
 
@@ -76,7 +76,7 @@ def test_text() raises:
     var db = open_db()
     for s in ["", "héllo ☃", "it's", "a\\b\n"]:
         assert_equal(db.one_column[String]("SELECT $1::text", [String(s)]), s)
-    with assert_raises(contains="nul_byte"):
+    with assert_raises(contains="NUL byte"):
         _ = db.one_column[String]("SELECT $1::text", [String("a\0b")])
     with assert_raises(contains="value is INTEGER"):
         _ = db.one_column[String]("SELECT 1")

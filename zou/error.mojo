@@ -162,35 +162,65 @@ struct PostgresError(Copyable, Writable):
 struct ExecuteReturnedResultsError(Copyable, Writable):
     """Error when `execute` is called for a statement that returns rows. Use `query` or `one_row` instead."""
 
-    pass
+    def write_to(self, mut writer: Some[Writer]):
+        """Writes the error message.
+
+        Args:
+            writer: The writer to write to.
+        """
+        writer.write("the statement returned rows: use `query()` or `one_row()` instead of `execute()`")
 
 
 @fieldwise_init
 struct QueryReturnedNoRowsError(Copyable, Writable):
     """Error when a query that was expected to return a row (e.g. `Connection.one_row`) did not return any."""
 
-    pass
+    def write_to(self, mut writer: Some[Writer]):
+        """Writes the error message.
+
+        Args:
+            writer: The writer to write to.
+        """
+        writer.write("the query returned no rows")
 
 
 @fieldwise_init
 struct QueryReturnedMoreThanOneRowError(Copyable, Writable):
     """Error when a query that was expected to return exactly one row (e.g. `Connection.one_row`) returned more."""
 
-    pass
+    def write_to(self, mut writer: Some[Writer]):
+        """Writes the error message.
+
+        Args:
+            writer: The writer to write to.
+        """
+        writer.write("the query returned more than one row")
 
 
 @fieldwise_init
 struct MultipleStatementError(Copyable, Writable):
     """Error when the SQL contains multiple statements."""
 
-    pass
+    def write_to(self, mut writer: Some[Writer]):
+        """Writes the error message.
+
+        Args:
+            writer: The writer to write to.
+        """
+        writer.write("the SQL contains more than one statement")
 
 
 @fieldwise_init
 struct NoStatementError(Copyable, Writable):
     """Error when the SQL contains no statement."""
 
-    pass
+    def write_to(self, mut writer: Some[Writer]):
+        """Writes the error message.
+
+        Args:
+            writer: The writer to write to.
+        """
+        writer.write("the SQL contains no statement")
 
 
 @fieldwise_init
@@ -242,10 +272,9 @@ struct SQLInputError(Copyable, Writable):
         Args:
             writer: The writer to write to.
         """
-        writer.write("SQLInputError(", self.msg, " at offset ", self.offset)
+        writer.write(self.msg, " at offset ", self.offset)
         if 0 <= self.offset < self.sql.byte_length():
             writer.write(": ", StringSpan(self.sql)[byte = self.offset :])
-        writer.write(")")
 
 
 def _statement_error(var error: PostgresError, parsed: ParsedSql) -> ZouError:
@@ -281,6 +310,22 @@ union PrepareError(Copyable, Writable):
 
     case no_statement(NoStatementError)
     """The SQL is empty or only a comment."""
+
+    def write_to(self, mut writer: Some[Writer]):
+        """Writes the error message of the case, without naming it; `repr()` does.
+
+        Args:
+            writer: The writer to write to.
+        """
+        match self:
+            case .postgres(e):
+                e.write_to(writer)
+            case .sql_input(e):
+                e.write_to(writer)
+            case .multiple_statements(e):
+                e.write_to(writer)
+            case .no_statement(e):
+                e.write_to(writer)
 
     @implicit
     def __init__(out self, var error: PostgresError):
@@ -345,6 +390,20 @@ union BindError(Copyable, Writable):
     case to_sql(ToSQLError)
     """A parameter value could not be converted to a Postgres value."""
 
+    def write_to(self, mut writer: Some[Writer]):
+        """Writes the error message of the case, without naming it; `repr()` does.
+
+        Args:
+            writer: The writer to write to.
+        """
+        match self:
+            case .parameter_count(e):
+                e.write_to(writer)
+            case .index(e):
+                e.write_to(writer)
+            case .to_sql(e):
+                e.write_to(writer)
+
     @implicit
     def __init__(out self, var error: InvalidParameterCountError):
         """Wraps a `InvalidParameterCountError`.
@@ -384,6 +443,20 @@ union ColumnError(Copyable, Writable):
 
     case conversion(ColumnConversionError)
     """The column value cannot be converted to the requested Mojo type."""
+
+    def write_to(self, mut writer: Some[Writer]):
+        """Writes the error message of the case, without naming it; `repr()` does.
+
+        Args:
+            writer: The writer to write to.
+        """
+        match self:
+            case .invalid_index(e):
+                e.write_to(writer)
+            case .invalid_name(e):
+                e.write_to(writer)
+            case .conversion(e):
+                e.write_to(writer)
 
     @implicit
     def __init__(out self, var error: InvalidColumnIndexError):
@@ -425,6 +498,20 @@ union QueryError(Copyable, Writable):
     case execute_returned_results(ExecuteReturnedResultsError)
     """`execute` was used for a statement that returns rows."""
 
+    def write_to(self, mut writer: Some[Writer]):
+        """Writes the error message of the case, without naming it; `repr()` does.
+
+        Args:
+            writer: The writer to write to.
+        """
+        match self:
+            case .no_rows(e):
+                e.write_to(writer)
+            case .more_than_one_row(e):
+                e.write_to(writer)
+            case .execute_returned_results(e):
+                e.write_to(writer)
+
     @implicit
     def __init__(out self, var error: QueryReturnedNoRowsError):
         """Wraps a `QueryReturnedNoRowsError`.
@@ -464,6 +551,20 @@ union TransactionError(Copyable, Writable):
 
     case rolled_back(TransactionRolledBackError)
     """`commit` was called after a statement in the transaction had failed, so the server rolled it back."""
+
+    def write_to(self, mut writer: Some[Writer]):
+        """Writes the error message of the case, without naming it; `repr()` does.
+
+        Args:
+            writer: The writer to write to.
+        """
+        match self:
+            case .transaction_closed(e):
+                e.write_to(writer)
+            case .savepoint_closed(e):
+                e.write_to(writer)
+            case .rolled_back(e):
+                e.write_to(writer)
 
     @implicit
     def __init__(out self, var error: TransactionClosedUnexpectedlyError):
@@ -528,6 +629,30 @@ union ZouError(Copyable, Writable):
 
     case from_sql(FromSQLError)
     """A Postgres value could not be converted to the requested Mojo type."""
+
+    def write_to(self, mut writer: Some[Writer]):
+        """Writes the error message of the case, without naming it; `repr()` does.
+
+        Args:
+            writer: The writer to write to.
+        """
+        match self:
+            case .postgres(e):
+                e.write_to(writer)
+            case .prepare(e):
+                e.write_to(writer)
+            case .bind(e):
+                e.write_to(writer)
+            case .column(e):
+                e.write_to(writer)
+            case .query(e):
+                e.write_to(writer)
+            case .transform(e):
+                e.write_to(writer)
+            case .transaction(e):
+                e.write_to(writer)
+            case .from_sql(e):
+                e.write_to(writer)
 
     @implicit
     def __init__(out self, var error: PostgresError):
