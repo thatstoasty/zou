@@ -5,7 +5,7 @@ for atomic database operations with rollback capabilities.
 """
 
 from zou.connection import Connection
-from zou.transaction import DeleteBehavior, IsolationLevel
+from zou.transaction import IsolationLevel
 
 
 def print_account_balances(mut db: Connection) raises:
@@ -17,7 +17,7 @@ def print_account_balances(mut db: Connection) raises:
 
 
 def example_basic_transaction() raises:
-    """Demonstrates basic transaction usage with commit."""
+    """Demonstrates a transaction that commits when its block ends."""
     print("=== Basic Transaction Example ===")
     var db = Connection.open()  # Uses the PGHOST, PGUSER, PGDATABASE, ... environment variables.
     db.execute_batch("""
@@ -41,7 +41,6 @@ def example_basic_transaction() raises:
             "UPDATE accounts SET balance = balance + $1 WHERE name = $2",
             (200.0, "Bob")
         )
-        tx.commit()
 
     print("After committed transaction (transferred $200 from Alice to Bob):")
     print_account_balances(db)
@@ -59,7 +58,7 @@ def example_transaction_rollback() raises:
     print("Before transaction:")
     print_account_balances(db)
 
-    # This transaction will be rolled back (default behavior)
+    # Without `rollback()`, the end of the block would commit.
     with db.transaction() as tx:
         _ = tx.execute(
             "UPDATE accounts SET balance = balance + $1 WHERE name = $2",
@@ -67,7 +66,7 @@ def example_transaction_rollback() raises:
         )
         print("Inside transaction (before rollback):")
         print_account_balances(tx.conn[])
-        # tx.rollback() is implicit when exiting without commit
+        tx.rollback()
 
     print("After rolled back transaction (changes discarded):")
     print_account_balances(db)
@@ -106,12 +105,10 @@ def example_savepoints() raises:
 
             # Try again with a smaller reduction
             _ = sp.execute("UPDATE inventory SET quantity = quantity - $1 WHERE item = $2", (10, "Apples"))
-            sp.commit()
+            # The end of the block keeps what was done since the rollback
 
         print("\nAfter savepoint (Apples reduced by 10 instead of zeroed):")
         print_inventory(tx.conn[])
-
-        tx.commit()
 
     print("\nFinal inventory after transaction:")
     print_inventory(db)
@@ -137,11 +134,6 @@ def example_nested_savepoints() raises:
                     # Rollback sp3 only
                     sp3.rollback()
                     _ = sp3.conn[].execute("INSERT INTO log (level, message) VALUES ($1, $2)", (4, "Savepoint 3 - after rollback"))
-                    sp3.commit()
-
-                sp2.commit()
-            sp1.commit()
-        tx.commit()
 
     print("Log entries (notice level 4 'will rollback' is gone):")
     var stmt = db.prepare("SELECT level, message FROM log ORDER BY id")
@@ -158,30 +150,35 @@ def example_isolation_levels() raises:
     with db.transaction(IsolationLevel.serializable) as tx:
         _ = tx.execute("INSERT INTO data VALUES ($1)", [1])
         print("Isolation level:", tx.one_column[String]("SHOW transaction_isolation"))
-        tx.commit()
 
     with db.transaction(IsolationLevel.repeatable_read, read_only=True) as tx:
         print("Total sum:", tx.one_column[Int]("SELECT SUM(value) FROM data"))
 
 
-def example_delete_behavior() raises:
-    """Demonstrates using delete_behavior to control transaction finalization."""
-    print("\n=== Drop Behavior Example ===")
+def example_errors_and_with_blocks() raises:
+    """Demonstrates how a transaction ends when its block raises, and without a block."""
+    print("\n=== Errors Example ===")
     var db = Connection.open()
-    db.execute_batch("CREATE TEMPORARY TABLE items (name TEXT)")
+    db.execute_batch("CREATE TEMPORARY TABLE items (name TEXT NOT NULL)")
 
-    # Default drop behavior is ROLLBACK
+    # A block that raises is rolled back, and the error carries on
+    try:
+        with db.transaction() as tx:
+            _ = tx.execute("INSERT INTO items VALUES ($1)", ["rolled_back"])
+            tx.execute_batch("INSERT INTO items VALUES (NULL)")
+    except e:
+        print("Rolled back:", e)
+
+    # Without a `with` block, a transaction is rolled back when dropped unless it was committed
     var tx = db.transaction()
-    _ = tx.execute("INSERT INTO items VALUES ($1)", ["will_rollback"])
-    tx^.finish()  # Rolls back by default
+    _ = tx.execute("INSERT INTO items VALUES ($1)", ["dropped"])
+    _ = tx^
 
-    # Change drop behavior to COMMIT
     tx = db.transaction()
-    _ = tx.execute("INSERT INTO items VALUES ($1)", ["will_commit"])
-    tx.delete_behavior = DeleteBehavior.COMMIT
-    tx^.finish()  # Commits because of delete_behavior
+    _ = tx.execute("INSERT INTO items VALUES ($1)", ["committed"])
+    tx.commit()
 
-    print("Items in table (only 'will_commit' should appear):")
+    print("Items in table (only 'committed' should appear):")
     var stmt = db.prepare("SELECT name FROM items")
     for row in stmt.query():
         print("  ", row.get[String](0))
@@ -193,4 +190,4 @@ def main() raises:
     example_savepoints()
     example_nested_savepoints()
     example_isolation_levels()
-    example_delete_behavior()
+    example_errors_and_with_blocks()

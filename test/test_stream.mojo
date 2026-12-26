@@ -351,6 +351,7 @@ def test_stale_cached_statement() raises:
         with assert_raises(contains="cached plan must not change result type"):
             var stale = tx.prepare_cached("SELECT * FROM t")
             _ = stale.stream()
+        tx.rollback()
     assert_equal(db.prepared_statement_cache_len(), 0)
     _ = db.prepare_cached("SELECT * FROM t")
     db.execute_batch("ALTER TABLE t DROP COLUMN y, ADD COLUMN z TEXT")
@@ -476,7 +477,7 @@ def test_transaction_ending_under_a_stream() raises:
     _ = tx.execute("INSERT INTO t VALUES (1)")
     var rows = conn[].stream(SERIES, (1000,))
     _ = rows.next()
-    tx^.finish()
+    _ = tx^
     # Rolled back, rather than left open because the connection was busy.
     assert_true(conn[].transaction_state() == TransactionState.none)
     assert_equal(conn[].one_column[Int]("SELECT count(*) FROM t"), 0)

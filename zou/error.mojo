@@ -24,11 +24,7 @@ from zou.params import InvalidParameterCountError
 from zou.placeholder import ParsedSql
 from zou.row import InvalidColumnIndexError, InvalidColumnNameError, RowTransformError
 from zou.sqlstate import SqlState
-from zou.transaction import (
-    SavepointClosedUnexpectedlyError,
-    TransactionClosedUnexpectedlyError,
-    TransactionRolledBackError,
-)
+from zou.transaction import TransactionRolledBackError
 from zou.types.from_sql import FromSQLError
 from zou.types.to_sql import ToSQLError
 from zou.util import _c_string
@@ -543,12 +539,6 @@ union QueryError(Copyable, Writable):
 union TransactionError(Copyable, Writable):
     """A transaction or savepoint did not end the way it was meant to."""
 
-    case transaction_closed(TransactionClosedUnexpectedlyError)
-    """A `Transaction` with the `PANIC` drop behavior was finished without being committed or rolled back."""
-
-    case savepoint_closed(SavepointClosedUnexpectedlyError)
-    """A `Savepoint` with the `PANIC` drop behavior was finished without being committed or rolled back."""
-
     case rolled_back(TransactionRolledBackError)
     """`commit` was called after a statement in the transaction had failed, so the server rolled it back."""
 
@@ -559,30 +549,8 @@ union TransactionError(Copyable, Writable):
             writer: The writer to write to.
         """
         match self:
-            case .transaction_closed(e):
-                e.write_to(writer)
-            case .savepoint_closed(e):
-                e.write_to(writer)
             case .rolled_back(e):
                 e.write_to(writer)
-
-    @implicit
-    def __init__(out self, var error: TransactionClosedUnexpectedlyError):
-        """Wraps a `TransactionClosedUnexpectedlyError`.
-
-        Args:
-            error: The error to wrap.
-        """
-        self = Self.transaction_closed(error^)
-
-    @implicit
-    def __init__(out self, var error: SavepointClosedUnexpectedlyError):
-        """Wraps a `SavepointClosedUnexpectedlyError`.
-
-        Args:
-            error: The error to wrap.
-        """
-        self = Self.savepoint_closed(error^)
 
     @implicit
     def __init__(out self, var error: TransactionRolledBackError):
@@ -833,24 +801,6 @@ union ZouError(Copyable, Writable):
             error: The error to wrap.
         """
         self = Self.query(QueryError(error^))
-
-    @implicit
-    def __init__(out self, var error: TransactionClosedUnexpectedlyError):
-        """Wraps a `TransactionClosedUnexpectedlyError` in its `TransactionError` group.
-
-        Args:
-            error: The error to wrap.
-        """
-        self = Self.transaction(TransactionError(error^))
-
-    @implicit
-    def __init__(out self, var error: SavepointClosedUnexpectedlyError):
-        """Wraps a `SavepointClosedUnexpectedlyError` in its `TransactionError` group.
-
-        Args:
-            error: The error to wrap.
-        """
-        self = Self.transaction(TransactionError(error^))
 
     @implicit
     def __init__(out self, var error: TransactionRolledBackError):

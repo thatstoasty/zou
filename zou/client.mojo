@@ -20,7 +20,6 @@ trait Client(Movable):
         print(add_user(db, "Alice"))
         with db.transaction() as tx:
             print(add_user(tx, "Bob"))
-            tx.commit()
     ```
 
     It has the methods that are the same in all three. Those whose result borrows the connection, such as `prepare()`

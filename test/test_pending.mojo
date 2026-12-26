@@ -156,7 +156,7 @@ def test_in_a_transaction() raises:
     var tx = conn[].transaction()
     # Taken from the connection, it doesn't keep the transaction alive.
     var query = conn[].start_query("INSERT INTO t VALUES (3)")
-    tx^.finish()
+    _ = tx^
     assert_true(conn[].transaction_state() == TransactionState.none)
     with assert_raises(contains="ended before the query"):
         _ = query^.result()

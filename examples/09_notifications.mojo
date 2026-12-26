@@ -10,7 +10,6 @@ def main() raises:
     with other.transaction() as tx:
         tx.notify("jobs", "resize image 1")
         tx.notify("jobs", "resize image 2")
-        tx.commit()
 
     var received = 0
     while received < 2:

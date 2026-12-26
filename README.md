@@ -405,16 +405,25 @@ def main() raises:
     with db.transaction() as tx:
         _ = tx.execute("INSERT INTO accounts VALUES ($1, $2)", ("Alice", 1000))
         _ = tx.execute("INSERT INTO accounts VALUES ($1, $2)", ("Bob", 500))
-        tx.commit()  # Without this, the transaction rolls back at the end of the block.
+        # The end of the block commits. If the block raises, it rolls back instead.
 
     with db.transaction(IsolationLevel.serializable) as tx:
         _ = tx.execute("UPDATE accounts SET balance = balance - 100 WHERE name = 'Alice'")
         _ = tx.execute("UPDATE accounts SET balance = balance + 100 WHERE name = 'Bob'")
-        tx.commit()
 
     with db.transaction(IsolationLevel.repeatable_read, read_only=True) as tx:
         print("Total:", tx.one_column[Float64]("SELECT sum(balance) FROM accounts"))
+
+    # Call `tx.rollback()` to end a transaction without saving anything.
+    with db.transaction() as tx:
+        _ = tx.execute("DELETE FROM accounts")
+        tx.rollback()
 ```
+
+- **A `with` block commits when it ends**, also by `return` or `break`. If it raises, the transaction is rolled back and the error carries on.
+- **A commit that fails raises its error** at the end of the block, and nothing is saved. That includes a block that caught the error of a failed statement and carried on: Postgres can only roll such a transaction back, so the end of the block raises `TransactionRolledBackError`. Call `tx.rollback()` if that is what you want, or use a savepoint.
+- **Without `with`**, a transaction is rolled back when dropped unless you call `commit()`.
+- **In a function that returns a value**, Mojo requires a `return` after the `with` block even if the block always returns, because it assumes a `with` block can swallow errors. This one never does.
 
 `set_transaction_options()` changes the defaults for a connection. `Transaction` and `Savepoint` forward the common `Connection` methods; reach the others through `tx.conn[]`.
 
@@ -433,7 +442,6 @@ def main() raises:
     with db.transaction() as tx:
         print(add_user(tx, "Bob"))
         print(add_user(tx, "Carol"))
-        tx.commit()
 ```
 
 `Client` has the methods whose results don't borrow the connection: `execute`, `execute_batch`, `query`, `one_row`, `maybe_one_row`, `one_column`, `notify` and `changes`.
@@ -460,7 +468,6 @@ def main() raises:
                 if len(batch) == 0:
                     break
                 _ = tx.execute("INSERT INTO done SELECT unnest($1::int[])", (batch^,))
-        tx.commit()
 ```
 
 With `scroll=True` it can also go back: `fetch()` and `move()` take negative counts, and `seek()` goes to a row by number. Every batch is a round trip, so prefer `stream()` if nothing else has to run on the connection.
@@ -484,11 +491,11 @@ def main() raises:
                 print("skipped a duplicate:", e)
                 # Undoes the savepoint, which also makes the transaction usable again.
                 sp.rollback()
-            sp.commit()
 
         _ = tx.execute("INSERT INTO users VALUES ($1)", ["Bob"])
-        tx.commit()
 ```
+
+Savepoints follow the same rules as transactions, but `sp.rollback()` leaves the savepoint open: changes made after it are kept when the block ends.
 
 ### Handling Errors
 
@@ -502,7 +509,7 @@ Most methods raise `ZouError`, which groups errors by what failed. Each group is
 | `column` | `ColumnError` | `invalid_index`, `invalid_name`, `conversion` |
 | `query` | `QueryError` | `no_rows`, `more_than_one_row`, `execute_returned_results` |
 | `transform` | `RowTransformError` | A row transform raised |
-| `transaction` | `TransactionError` | `transaction_closed`, `savepoint_closed`, `rolled_back` |
+| `transaction` | `TransactionError` | `rolled_back` |
 | `from_sql` | `FromSQLError` | A value couldn't be converted to the requested type |
 
 `code()` returns the [SQLSTATE](https://www.postgresql.org/docs/current/errcodes-appendix.html) wherever it is nested, and `postgres_error()` the whole server error: its message, detail, hint, table, column and constraint.
@@ -660,7 +667,6 @@ def main() raises:
             _ = file.seek(-5, SeekFrom.end)
             print(String(from_utf8=file.read(5)))  # world
         tx.delete_large_object(oid)
-        tx.commit()
 ```
 
 ### Column Metadata

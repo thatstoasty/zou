@@ -26,7 +26,7 @@ from zou.row import MappedRows, Row, RowIndex, Rows, StatementResult
 from zou.sqlstate import SqlState
 from zou.statement import Statement
 from zou.stream import RowStream
-from zou.transaction import DeleteBehavior, IsolationLevel, Savepoint, Transaction, TransactionOptions, TransactionState
+from zou.transaction import IsolationLevel, Savepoint, Transaction, TransactionOptions, TransactionState
 from zou.types.datetime import Date, Time, Timestamp, TimestampTz
 from zou.types.from_sql import FromSQL
 from zou.types.interval import Interval

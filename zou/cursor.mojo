@@ -21,7 +21,6 @@ struct Cursor[origin: MutOrigin](Movable):
                     if len(batch) == 0:
                         break
                     _ = tx.execute("INSERT INTO seen SELECT unnest($1::int[])", (batch^,))
-            tx.commit()
     ```
 
     It ends with the transaction, or when a savepoint made before it is rolled back. Fetching from it then raises an

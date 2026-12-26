@@ -39,7 +39,6 @@ struct LargeObject[origin: MutOrigin](ImplicitlyCopyable):
                 file.write("hello world".as_bytes())
                 _ = file.seek(6)
                 print(String(from_utf8=file.read(5)))  # world
-            tx.commit()
     ```
 
     Up to a few hundred megabytes, a `bytea` column is simpler: it needs no transaction and is deleted with its row.

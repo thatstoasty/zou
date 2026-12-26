@@ -34,7 +34,6 @@ def main() raises:
                 if len(ids) == 0:
                     break
                 print("Updated", tx.execute("UPDATE jobs SET done = true WHERE id = ANY($1)", (ids^,)))
-        tx.commit()
 
     var first = db.one_column[List[Int]]("SELECT array_agg(id ORDER BY id) FROM jobs WHERE done AND id < $1", (5,))
     print(first)

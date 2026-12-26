@@ -1183,9 +1183,8 @@ struct Connection(Client):
     ) raises ZouError -> Transaction[origin_of(self)]:
         """Begin a new transaction.
 
-        The transaction defaults to rolling back when it is dropped. If you
-        want the transaction to commit, you must call `commit()` or
-        set its `delete_behavior` to `DeleteBehavior.COMMIT`.
+        Used in a `with` block, it is committed when the block ends normally and rolled back if the
+        block raises. Otherwise it is rolled back when dropped, unless you call `commit()`.
 
         If a statement fails, the server rejects every further one until the transaction is rolled back.
         Use a savepoint around a statement whose failure you want to recover from.
@@ -1208,10 +1207,9 @@ struct Connection(Client):
         from zou import Connection, IsolationLevel
 
         def perform_queries(mut conn: Connection) raises:
-            var tx = conn.transaction(IsolationLevel.serializable)
-            _ = tx.execute("INSERT INTO users (name) VALUES ($1)", ["Alice"])
-            _ = tx.execute("INSERT INTO users (name) VALUES ($1)", ["Bob"])
-            tx.commit()
+            with conn.transaction(IsolationLevel.serializable) as tx:
+                _ = tx.execute("INSERT INTO users (name) VALUES ($1)", ["Alice"])
+                _ = tx.execute("INSERT INTO users (name) VALUES ($1)", ["Bob"])
         ```
         """
         var options = self._transaction_options
@@ -1236,9 +1234,8 @@ struct Connection(Client):
 
         Outside of a transaction this also begins one, which ends with the savepoint.
 
-        The savepoint defaults to rolling back when it is dropped. If you want
-        the savepoint to commit, you must call `commit()` or
-        set its `delete_behavior` to `DeleteBehavior.COMMIT`.
+        Used in a `with` block, it is committed when the block ends normally and rolled back if the
+        block raises. Otherwise it is rolled back when dropped, unless you call `commit()`.
 
         Args:
             name: The name of the savepoint. If None, a default name is used.
@@ -1255,10 +1252,9 @@ struct Connection(Client):
         from zou import Connection
 
         def perform_queries(mut conn: Connection) raises:
-            var sp = conn.savepoint()
-            _ = sp.execute("INSERT INTO users (name) VALUES ($1)", ["Alice"])
-            _ = sp.execute("INSERT INTO users (name) VALUES ($1)", ["Bob"])
-            sp.commit()
+            with conn.savepoint() as sp:
+                _ = sp.execute("INSERT INTO users (name) VALUES ($1)", ["Alice"])
+                _ = sp.execute("INSERT INTO users (name) VALUES ($1)", ["Bob"])
         ```
         """
         if name:

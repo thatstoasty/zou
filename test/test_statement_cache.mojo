@@ -70,6 +70,7 @@ def test_schema_change() raises:
         var stale = tx.prepare_cached(sql)
         with assert_raises(contains="cached plan"):
             _ = stale.query(["1"])
+        tx.rollback()
     assert_equal(db.prepared_statement_cache_len(), 0)
     stmt = db.prepare_cached(sql)
     assert_equal(stmt.one_column[String](["1"]), "1")

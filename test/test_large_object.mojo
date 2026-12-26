@@ -58,11 +58,13 @@ def test_errors() raises:
     with db.transaction() as tx:
         with assert_raises(contains="does not exist"):
             _ = tx.open_large_object(1)
+        tx.rollback()
     with db.transaction() as tx:
         var oid = tx.create_large_object()
         with assert_raises(contains="not opened for writing"):
             with tx.open_large_object(oid, read_only=True) as file:
                 file.write("x".as_bytes())
+        tx.rollback()
     with db.transaction() as tx:
         var file = tx.open_large_object(tx.create_large_object())
         file.close()
@@ -70,6 +72,7 @@ def test_errors() raises:
             _ = file.read(1)
         # Finding that out didn't involve the server, so the transaction is fine.
         assert_equal(tx.one_column[Int]("SELECT 1"), 1)
+        tx.rollback()
 
 
 def test_after_the_transaction() raises:
@@ -113,6 +116,7 @@ def test_savepoint() raises:
         # Dropping the object, which the rollback had closed, did no harm.
         with tx.open_large_object(oid) as file:
             assert_equal(file.size(), 0)
+        tx.rollback()
 
 
 def main() raises:

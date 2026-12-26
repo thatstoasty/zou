@@ -450,7 +450,7 @@ def test_transaction_ending_under_a_copy() raises:
     var tx = conn[].transaction()
     var copy = conn[].copy_in("COPY t FROM STDIN")
     copy.write_row((1, "x"))
-    tx^.finish()
+    _ = tx^
     assert_true(conn[].transaction_state() == TransactionState.none)
     with assert_raises(contains="the transaction ended"):
         _ = copy.finish()
@@ -458,7 +458,7 @@ def test_transaction_ending_under_a_copy() raises:
     tx = conn[].transaction()
     var source = conn[].copy_out("COPY (SELECT generate_series(1, 100000)) TO STDOUT")
     _ = source.read()
-    tx^.finish()
+    _ = tx^
     assert_true(conn[].transaction_state() == TransactionState.none)
     with assert_raises(contains="the transaction ended"):
         _ = source.read()

@@ -58,6 +58,7 @@ def test_transactions() raises:
     db.listen(channel)
     with other.transaction() as tx:
         tx.notify(channel, "rolled back")
+        tx.rollback()
     with other.transaction() as tx:
         tx.notify(channel, "committed")
         assert_equal(len(db.notifications(timeout=0.05)), 0)

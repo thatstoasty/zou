@@ -160,6 +160,7 @@ def test_in_a_transaction() raises:
             with assert_raises(contains="unique_violation"):
                 with sp.pipeline() as p:
                     _ = p.execute(INSERT, (1, "again"))
+            sp.rollback()
         tx.commit()
     assert_equal(_count(db), 1)
 
@@ -171,7 +172,7 @@ def test_transaction_ending_under_a_pipeline() raises:
     # Taken from the connection, it doesn't keep the transaction alive.
     var p = conn[].pipeline()
     _ = p.execute(INSERT, (1, "a"))
-    tx^.finish()
+    _ = tx^
     with assert_raises(contains="ended before the pipeline"):
         _ = p.sync()
     _ = p^

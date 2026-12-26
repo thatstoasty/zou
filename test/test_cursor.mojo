@@ -57,16 +57,19 @@ def test_errors() raises:
         # The offset is that in the query, not in the statement zou sends.
         with assert_raises(contains="at offset 13: nope"):
             _ = tx.cursor("SELECT 'é', nope")
+        tx.rollback()
     with db.transaction() as tx:
         with assert_raises(contains="expected 1"):
             _ = tx.cursor("SELECT $1::int")
         with assert_raises():
             _ = tx.cursor("DELETE FROM pg_class")
+        tx.rollback()
     with db.transaction() as tx:
         with tx.cursor("SELECT 10 / (3 - g) FROM generate_series(1, 5) g") as cursor:
             assert_equal(len(cursor.fetch(2).map(_first).collect()), 2)
             with assert_raises(contains="division by zero"):
                 _ = cursor.fetch(2)
+        tx.rollback()
 
 
 def test_closing_does_not_hurt_the_transaction() raises:
@@ -77,6 +80,7 @@ def test_closing_does_not_hurt_the_transaction() raises:
             sp.execute_batch("ROLLBACK TO SAVEPOINT zou_sp")
             with assert_raises(contains="does not exist"):
                 _ = cursor.fetch(1)
+            sp.rollback()
         # Dropping the cursor, which the rollback had closed, was no error.
     with db.transaction() as tx:
         with tx.savepoint() as sp:

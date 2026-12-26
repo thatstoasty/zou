@@ -11,7 +11,6 @@ def main() raises:
         with tx.open_large_object(oid) as file:
             for i in range(1000):
                 file.write(String(t"line {i}\n").as_bytes())
-        tx.commit()
 
     with db.transaction() as tx:
         var oid = tx.one_column[UInt32]("SELECT content FROM files WHERE name = $1", ("log.txt",))
@@ -22,4 +21,3 @@ def main() raises:
             print(String(from_utf8=file.read(18)), end="")
         # Nothing else deletes it.
         tx.delete_large_object(oid)
-        tx.commit()
