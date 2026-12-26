@@ -5,13 +5,9 @@ from std.testing import TestSuite, assert_equal, assert_false, assert_raises, as
 from zou import DataType, Int, List, Optional, Row, String
 
 
-struct Tagged(Copyable, Defaultable):
+struct Tagged(Copyable):
     var id: Int
     var tags: List[String]
-
-    def __init__(out self):
-        self.id = 0
-        self.tags = List[String]()
 
 
 def test_numbers() raises:

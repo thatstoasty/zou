@@ -1,6 +1,6 @@
 """Result rows."""
 from std.builtin.rebind import downcast
-from std.memory import ArcPointer
+from std.memory import ArcPointer, MaybeUninit
 from zou.error import ColumnConversionError, ColumnError, ZouError
 from zou.result import RawResult
 from zou.types.from_sql import FromSQL, FromSQLError
@@ -863,13 +863,21 @@ struct MappedRows[T: Movable, F: RowTransformFn[T], R: RowSource = Rows](Fallibl
         return result^
 
 
-def __all_dtors_are_trivial[T: AnyType]() -> Bool:
-    comptime r = reflect[T]
-    comptime for i in range(r.field_count()):
-        comptime type = r.field_types()[i]
-        if not downcast[type, Deinitable].__unsafe_is_trivially_deinitable:
-            return False
-    return True
+def _deinit_leading_fields[T: AnyType](mut target: T, count: Int):
+    """Destroys the first `count` fields of a partially initialized struct, leaving the rest alone.
+
+    Parameters:
+        T: The struct type. Its fields must be `Movable & Deinitable`.
+
+    Args:
+        target: The struct, whose own destructor must not run afterwards.
+        count: How many fields, in declaration order, are initialized.
+    """
+    comptime field_types = reflect[T].field_types()
+    comptime for i in range(reflect[T].field_count()):
+        if i < count:
+            ref field = __struct_field_ref(i, target)
+            Pointer(to=field).unsafe_bitcast[downcast[field_types[i], MoveDestructible]]().unsafe_deinit_pointee()
 
 
 struct TypedRows[T: MoveDestructible, R: RowSource = Rows](FallibleIterator):
@@ -905,7 +913,7 @@ struct TypedRows[T: MoveDestructible, R: RowSource = Rows](FallibleIterator):
         self.error = None
 
     @staticmethod
-    def _transform(row: Row, out result: Self.T) raises ZouError:
+    def _transform(row: Row) raises ZouError -> Self.T:
         """Transforms a Row into the target type T.
 
         Args:
@@ -919,16 +927,6 @@ struct TypedRows[T: MoveDestructible, R: RowSource = Rows](FallibleIterator):
             InvalidColumnIndexError: If the column index is out of bounds.
             ColumnConversionError: If the column value cannot be converted to type `S`.
         """
-        comptime if conforms_to(Self.T, Defaultable):
-            result = Self.T()
-        else:
-            # If we use mark_initialized with a struct that has something like a pointer
-            # field that doesn't become initialized it will cause a crash if parsing fails.
-            comptime assert __all_dtors_are_trivial[
-                Self.T
-            ](), "Cannot deserialize non-Defaultable struct containing fields with non-trivial destructors"
-            __mlir_op.`lit.ownership.mark_initialized`(__get_mvalue_as_litref(result))
-
         comptime r = reflect[Self.T]
         comptime assert r.is_struct(), "TypedRows can only transform to struct types."
 
@@ -945,18 +943,31 @@ struct TypedRows[T: MoveDestructible, R: RowSource = Rows](FallibleIterator):
                 ),
             )
 
-        comptime for i in range(field_count):
-            comptime field_name = field_names[i]
-            comptime field_type = field_types[i]
-            comptime assert conforms_to(
-                field_type, FromSQL
-            ), t"Field '{field_name}' of struct '{r.name()}' does not implement FromSQL."
+        # Write each field straight into uninitialized storage, so `T` needs no default constructor.
+        # If a column fails, only the fields already written may be destroyed.
+        var slot = MaybeUninit[Self.T]()
+        var initialized = 0
+        try:
+            comptime for i in range(field_count):
+                comptime field_name = field_names[i]
+                comptime field_type = field_types[i]
+                comptime assert conforms_to(
+                    field_type, FromSQL
+                ), t"Field '{field_name}' of struct '{r.name()}' does not implement FromSQL."
+                comptime assert conforms_to(
+                    field_type, MoveDestructible
+                ), t"Field '{field_name}' of struct '{r.name()}' does not conform to `Movable & Deinitable`."
 
-            ref field = __struct_field_ref(i, result)
-            comptime assert conforms_to(
-                type_of(field), MoveDestructible
-            ), t"Field '{field_name}' of struct '{r.name()}' does not conform to `Movable & Deinitable`."
-            field = row.get[type_of(field)](i)
+                comptime FieldType = downcast[field_type, MoveDestructible]
+                ref field = __struct_field_ref(i, slot.unsafe_assume_init())
+                Pointer(to=field).unsafe_bitcast[FieldType]().unsafe_write(row.get[FieldType](i))
+                initialized = i + 1
+        except e:
+            _deinit_leading_fields(slot.unsafe_assume_init(), initialized)
+            slot^.unsafe_forget()
+            raise e^
+
+        return slot^.unsafe_assume_init()
 
     def next(mut self) raises ZouError -> Optional[Self.T]:
         """Returns the next converted row.

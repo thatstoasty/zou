@@ -3,21 +3,13 @@ from zou.row import Row
 
 
 @fieldwise_init
-struct Employee(Defaultable, Writable):
+struct Employee(Writable):
     var id: Int
     var name: String
     var age: Int8
     var address: String
     var salary: Float64
     var is_active: Bool
-
-    def __init__(out self):
-        self.id = 0
-        self.name = ""
-        self.age = 0
-        self.address = ""
-        self.salary = 0
-        self.is_active = False
 
 
 def main() raises:

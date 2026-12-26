@@ -10,13 +10,9 @@ comptime FAILS_AT_FIVE = "SELECT 1/(5-g) FROM generate_series(1, 10) g"
 
 
 @fieldwise_init
-struct Pair(Copyable, Defaultable):
+struct Pair(Copyable):
     var id: Int
     var name: String
-
-    def __init__(out self):
-        self.id = 0
-        self.name = ""
 
 
 def _to_int(row: Row) raises -> Int:

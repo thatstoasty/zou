@@ -14,23 +14,15 @@ comptime ROWS = "SELECT id, name, value FROM bench"
 comptime INSERT = "INSERT INTO target VALUES ($1, $2, $3)"
 
 
-struct BenchRow(Defaultable, Movable):
+@fieldwise_init
+struct BenchRow(Movable):
     var id: Int
     var name: String
     var value: Float64
 
-    def __init__(out self):
-        self.id = 0
-        self.name = String()
-        self.value = 0
-
 
 def _to_bench_row(row: Row) raises -> BenchRow:
-    var result = BenchRow()
-    result.id = row.get[Int](0)
-    result.name = row.get[String](1)
-    result.value = row.get[Float64](2)
-    return result^
+    return BenchRow(id=row.get[Int](0), name=row.get[String](1), value=row.get[Float64](2))
 
 
 # ===----------------------------------------------------------------------=== #

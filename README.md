@@ -244,13 +244,9 @@ def main() raises:
 from zou import Connection, Row
 
 @fieldwise_init
-struct User(Copyable, Defaultable, Writable):
+struct User(Copyable, Writable):
     var id: Int
     var name: String
-
-    def __init__(out self):
-        self.id = 0
-        self.name = ""
 
 def main() raises:
     var db = Connection.open()
@@ -290,7 +286,7 @@ A `for` loop can't raise, so a loop over mapped rows ends early if a row can't b
 
 Pass a closure that captures variables by name, as `stmt.query(transform=f)`. Without the name, the compiler takes it for the parameters.
 
-Reflection needs either a `Defaultable` struct, or one whose fields are all trivially destructible.
+`query[T]()` fills the struct's fields in declaration order from the row's columns, so the query must return exactly one column per field. Every field must implement `FromSQL`, and the struct doesn't need a default constructor.
 
 ### Streaming Large Results
 

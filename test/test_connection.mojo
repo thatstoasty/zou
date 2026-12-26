@@ -6,13 +6,9 @@ from zou import SIMD, Connection, Int, Row, String, version, version_number
 
 
 @fieldwise_init
-struct Person(Copyable, Defaultable):
+struct Person(Copyable):
     var id: Int
     var name: String
-
-    def __init__(out self):
-        self.id = 0
-        self.name = ""
 
 
 @fieldwise_init
