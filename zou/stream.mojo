@@ -288,12 +288,13 @@ struct RowStream[origin: MutOrigin](FallibleIterator, RowSource):
         return MappedRows[T, F, Self](self^, transform^)
 
     def as_type[T: MoveDestructible](var self) -> TypedRows[T, Self]:
-        """Returns an iterator that converts each row into the struct `T`.
+        """Returns an iterator that converts each row into a `T`.
 
         Parameters:
-            T: The target struct type to map each row to.
+            T: The type to convert each row into: a type that implements `FromSQL`, or a struct whose fields do, which
+                are read from the columns with the same names.
 
         Returns:
-            An iterator that yields transformed rows.
+            An iterator that yields converted rows.
         """
         return TypedRows[T, Self](self^)

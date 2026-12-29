@@ -439,20 +439,31 @@ struct Statement[conn: MutOrigin](Movable):
         //,
         T: MoveDestructible,
     ](mut self, params: P = ()) raises ZouError -> TypedRows[T]:
-        """Executes the query and returns a mapped iterator that transforms each row.
+        """Executes the query and returns an iterator that converts each row to `T`.
 
-        This method applies a transformation function to each row returned by the query,
-        allowing you to convert database rows into custom types.
+        If `T` implements `FromSQL`, the query must return one column, which is converted to `T`. Otherwise `T` must be
+        a struct, and each field is read from the column with the same name, ignoring case. If the columns don't match
+        `T`, reading the first row raises a `RowTransformError`.
+
+        ```mojo
+        from zou import Connection
+
+        def main() raises:
+            var db = Connection.open()
+            var stmt = db.prepare("SELECT generate_series(1, 2)")
+            for n in stmt.query[Int]():
+                print(n)
+        ```
 
         Parameters:
             P: The type of the parameters to bind. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
-            T: The type that each row will be transformed into.
+            T: The type to convert each row into: a type that implements `FromSQL`, or a struct whose fields do.
 
         Args:
             params: Parameters to bind to the statement. Must conform to the `Params` trait (e.g., a tuple or a list of parameters).
 
         Returns:
-            A MappedRows iterator that yields transformed values of type T.
+            A TypedRows iterator that yields values of type `T`.
 
         Raises:
             PostgresError: If the server reports an error.
@@ -573,7 +584,10 @@ struct Statement[conn: MutOrigin](Movable):
     ](mut self, params: P = (), *, chunk_size: Int = DEFAULT_CHUNK_SIZE) raises ZouError -> TypedRows[
         T, RowStream[origin_of(self, self.connection[])]
     ]:
-        """Runs a query and converts its rows into the struct `T` while the server is still sending them.
+        """Runs a query and converts its rows into `T`s while the server is still sending them.
+
+        `T` is a type that implements `FromSQL`, for a query with one column, or a struct whose fields are read from
+        the columns with the same names. See `TypedRows`.
 
         Unlike `query()`, this holds `chunk_size` rows in memory rather than all of them. The connection is busy
         until the last row has been read. See `RowStream`, also for why to use a `with` block.

@@ -643,13 +643,14 @@ struct Rows(Iterator, _ResettableSource):
         return MappedRows(self^, transform^)
 
     def as_type[T: MoveDestructible](var self) -> TypedRows[T]:
-        """Returns an iterator that converts each row into the struct `T`.
+        """Returns an iterator that converts each row into a `T`.
 
         Parameters:
-            T: The target struct type to map each row to.
+            T: The type to convert each row into: a type that implements `FromSQL`, or a struct whose fields do, which are read
+                from the columns with the same names.
 
         Returns:
-            An iterator that yields transformed rows.
+            An iterator that yields converted rows.
         """
         return TypedRows[T](self^)
 
@@ -881,14 +882,18 @@ def _deinit_leading_fields[T: AnyType](mut target: T, count: Int):
 
 
 struct TypedRows[T: MoveDestructible, R: RowSource = Rows](FallibleIterator):
-    """An iterator that converts each row into the struct `T`, field by field.
+    """An iterator that converts each row into a `T`.
+
+    If `T` implements `FromSQL`, the query must return one column, which is converted to `T`. Otherwise `T` must be a
+    struct, and each field is read from the column with the same name, ignoring ASCII case, in whatever order the
+    query returns them. The query must then return exactly one column per field.
 
     Errors from converting a column are raised by `next()` and `collect()`. Because a `for` loop cannot
     raise, it stops on the first error instead: use a `with` block, which raises the
     error at its end, or loop over a named variable and call `raise_if_error()` afterwards.
 
     Parameters:
-        T: The target struct type to map each row to. Must be a struct type where each field implements FromSQL.
+        T: The type to convert each row into: a type that implements `FromSQL`, or a struct whose fields do.
         R: Where the rows come from.
     """
 
@@ -899,6 +904,9 @@ struct TypedRows[T: MoveDestructible, R: RowSource = Rows](FallibleIterator):
     """The underlying rows."""
     var _current_row: Optional[Row]
     """The row `_advance()` moved to."""
+    var _columns: List[Int]
+    """The column each field of `T` is read from, in field order, or the only column if `T` implements `FromSQL`.
+    Empty until the first row is converted. Every row of a result has the same columns."""
     var error: Optional[ZouError]
     """The error that ended a `for` loop over these rows, if any."""
 
@@ -910,38 +918,92 @@ struct TypedRows[T: MoveDestructible, R: RowSource = Rows](FallibleIterator):
         """
         self.rows = rows^
         self._current_row = None
+        self._columns = []
         self.error = None
 
     @staticmethod
-    def _transform(row: Row) raises ZouError -> Self.T:
+    def _match_columns(row: Row) raises ZouError -> List[Int]:
+        """Finds the column each field of `T` is read from, by name, or the only column if `T` implements `FromSQL`.
+
+        Args:
+            row: A row of the result whose columns to match.
+
+        Returns:
+            The column indexes, in field order.
+
+        Raises:
+            RowTransformError: If the columns and the fields don't match one to one, or `T` implements `FromSQL` and
+                there isn't exactly one column.
+        """
+        comptime r = reflect[Self.T]
+        var column_count = Int(row.column_count())
+        comptime if conforms_to(Self.T, FromSQL):
+            if column_count != 1:
+                raise RowTransformError(
+                    t"Expected one column to convert to '{r.name()}', but the query returned {column_count}."
+                )
+            return [0]
+
+        comptime assert r.is_struct(), "TypedRows can only transform to struct types."
+
+        comptime field_count = r.field_count()
+        comptime field_names = r.field_names()
+
+        if field_count != column_count:
+            raise RowTransformError(
+                (
+                    t"Field count mismatch: struct '{r.name()}' has {Int(field_count)} fields, but query"
+                    t" returned {column_count} columns."
+                ),
+            )
+
+        var columns = List[Int](capacity=field_count)
+        comptime for i in range(field_count):
+            comptime field_name = field_names[i]
+            var column: Int
+            try:
+                column = Int(row.column_index(field_name))
+            except:
+                var names = List[String](capacity=column_count)
+                for j in range(column_count):
+                    names.append(row._result[].columns[j].name.copy())
+                raise RowTransformError(
+                    (
+                        t"No column named '{field_name}' for that field of struct '{r.name()}'. The query returned:"
+                        t" {', '.join(names)}. Rename a column with `AS`."
+                    ),
+                )
+            # Only possible if two field names differ by case alone. As the counts are equal, every column is
+            # used exactly once if none is used twice.
+            if column in columns:
+                raise RowTransformError(
+                    t"Column '{field_name}' matches more than one field of struct '{r.name()}'.",
+                )
+            columns.append(column)
+        return columns^
+
+    @staticmethod
+    def _transform(row: Row, columns: List[Int]) raises ZouError -> Self.T:
         """Transforms a Row into the target type T.
 
         Args:
             row: The Row to transform.
+            columns: The column to read each field from, in field order.
 
         Returns:
             The transformed value of type T.
 
         Raises:
-            RowTransformError: If the transformation fails.
             InvalidColumnIndexError: If the column index is out of bounds.
             ColumnConversionError: If the column value cannot be converted to type `S`.
         """
-        comptime r = reflect[Self.T]
-        comptime assert r.is_struct(), "TypedRows can only transform to struct types."
+        comptime if conforms_to(Self.T, FromSQL):
+            return row.get[Self.T](columns[0])
 
+        comptime r = reflect[Self.T]
         comptime field_count = r.field_count()
         comptime field_names = r.field_names()
         comptime field_types = r.field_types()
-
-        var column_count = row.column_count()
-        if field_count != Int(column_count):
-            raise RowTransformError(
-                (
-                    t"Field count mismatch: struct '{r.name()}' has {Int(field_count)} fields, but query"
-                    t" returned {Int(column_count)} columns."
-                ),
-            )
 
         # Write each field straight into uninitialized storage, so `T` needs no default constructor.
         # If a column fails, only the fields already written may be destroyed.
@@ -960,7 +1022,7 @@ struct TypedRows[T: MoveDestructible, R: RowSource = Rows](FallibleIterator):
 
                 comptime FieldType = downcast[field_type, MoveDestructible]
                 ref field = __struct_field_ref(i, slot.unsafe_assume_init())
-                Pointer(to=field).unsafe_bitcast[FieldType]().unsafe_write(row.get[FieldType](i))
+                Pointer(to=field).unsafe_bitcast[FieldType]().unsafe_write(row.get[FieldType](columns[i]))
                 initialized = i + 1
         except e:
             _deinit_leading_fields(slot.unsafe_assume_init(), initialized)
@@ -1006,7 +1068,10 @@ struct TypedRows[T: MoveDestructible, R: RowSource = Rows](FallibleIterator):
             InvalidColumnIndexError: If the column index is out of bounds.
             ColumnConversionError: If the column value cannot be converted to type `S`.
         """
-        return Self._transform(self._current_row.value())
+        ref row = self._current_row.value()
+        if not self._columns:
+            self._columns = Self._match_columns(row)
+        return Self._transform(row, self._columns)
 
     def _set_error(mut self, var error: ZouError):
         """Stores the error that ended a `for` loop.

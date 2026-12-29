@@ -905,7 +905,10 @@ struct Connection(Client):
     ](mut self, var sql: String, params: P = (), *, chunk_size: Int = DEFAULT_CHUNK_SIZE) raises ZouError -> TypedRows[
         T, RowStream[origin_of(self)]
     ]:
-        """Runs a query and converts its rows into the struct `T` while the server is still sending them.
+        """Runs a query and converts its rows into `T`s while the server is still sending them.
+
+        `T` is a type that implements `FromSQL`, for a query with one column, or a struct whose fields are read from
+        the columns with the same names. See `TypedRows`.
 
         This takes one round trip to start, like `one_row()`. The connection is busy until the last row has been
         read. See `RowStream`, also for why to use a `with` block.

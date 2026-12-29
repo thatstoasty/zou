@@ -5,7 +5,7 @@ from zou.oid import INT4_OID
 from zou.types.from_sql import FromSQL, FromSQLError
 from zou.types.value_ref import ValueRef
 
-from zou import SIMD, Array, DataType, Dict, Int, List, Row, String, Tuple
+from zou import SIMD, Array, DataType, Date, Dict, Int, List, Row, String, Tuple
 
 
 def _get_int(r: Row) raises -> Int:
@@ -150,7 +150,7 @@ def test_typed_rows_errors() raises:
     with assert_raises(contains="Field count mismatch"):
         _ = stmt.query[TwoInts]().collect()
     _ = stmt^
-    var text = db.prepare("SELECT 1, 'x'")
+    var text = db.prepare("SELECT 1 AS a, 'x' AS b")
     with assert_raises(contains="value is TEXT, expected INTEGER"):
         _ = text.query[TwoInts]().collect()
 
@@ -181,7 +181,8 @@ def test_typed_rows_destroy_fields_once() raises:
     var address = Int(live.unsafe_ptr())
     var db = open_db()
     var stmt = db.prepare(
-        "SELECT $1::bigint, 'a name too long to be stored inline', $1, 1, $1 UNION ALL SELECT $1, 'b', $1, 2, $1"
+        "SELECT $1::bigint AS a, 'a name too long to be stored inline' AS name, $1 AS b, 1 AS n, $1 AS c"
+        " UNION ALL SELECT $1, 'b', $1, 2, $1"
     )
     var rows = stmt.query[_TrackedRow]([address]).collect()
     assert_equal(len(rows), 2)
@@ -199,9 +200,9 @@ def test_typed_rows_failed_column_destroys_only_earlier_fields() raises:
     # Fails on the first, a middle and the last column. Destroying a field that was never written
     # would crash or make the count negative; skipping one that was would leave it positive.
     for sql in [
-        "SELECT 'bad', 'a name too long to be stored inline', $1::bigint, 1, $1",
-        "SELECT $1::bigint, 'a name too long to be stored inline', $1, 'bad', $1",
-        "SELECT $1::bigint, 'a name too long to be stored inline', $1, 1, 'bad'",
+        "SELECT 'bad' AS a, 'a name too long to be stored inline' AS name, $1::bigint AS b, 1 AS n, $1 AS c",
+        "SELECT $1::bigint AS a, 'a name too long to be stored inline' AS name, $1 AS b, 'bad' AS n, $1 AS c",
+        "SELECT $1::bigint AS a, 'a name too long to be stored inline' AS name, $1 AS b, 1 AS n, 'bad' AS c",
     ]:
         var stmt = db.prepare(sql)
         with assert_raises(contains="value is TEXT, expected INTEGER"):
@@ -209,6 +210,119 @@ def test_typed_rows_failed_column_destroys_only_earlier_fields() raises:
         assert_equal(live[0], 0)
     # Reading through `live` here keeps the counter allocated until every row is gone.
     assert_equal(len(live), 1)
+
+
+struct _Name(Copyable):
+    var first: String
+    var last: String
+
+
+struct _CaseClash(Movable):
+    var x: Int
+    var X: Int
+
+
+def test_typed_rows_match_columns_by_name() raises:
+    var db = open_db()
+    db.execute_batch(
+        'CREATE TABLE p ("LAST" TEXT, "First" TEXT);',
+        "INSERT INTO p VALUES ('Lovelace', 'Ada'), ('Hopper', 'Grace')",
+    )
+    var stmt = db.prepare("SELECT * FROM p")
+    var names = stmt.query[_Name]().collect()
+    assert_equal(len(names), 2)
+    assert_equal(names[0].first, "Ada")
+    assert_equal(names[0].last, "Lovelace")
+    assert_equal(names[1].first, "Grace")
+    assert_equal(names[1].last, "Hopper")
+    # Starting again reads the same columns.
+    var rows = stmt.query[_Name]()
+    assert_equal(rows.next().value().first, "Ada")
+    rows.reset()
+    assert_equal(rows.next().value().last, "Lovelace")
+
+
+def test_typed_rows_column_mismatch_raises() raises:
+    var db = open_db()
+    var stmt = db.prepare("SELECT 'Ada' AS first, 'Lovelace' AS surname")
+    with assert_raises(contains="No column named 'last'"):
+        _ = stmt.query[_Name]().collect()
+    with assert_raises(contains="first, surname"):
+        _ = stmt.query[_Name]().collect()
+    # A `for` loop stops at the error and keeps it.
+    var rows = stmt.query[_Name]()
+    for _ in rows:
+        assert_true(False)
+    with assert_raises(contains="No column named 'last'"):
+        rows.raise_if_error()
+    _ = rows^
+    # A repeated column name leaves another field without a column.
+    stmt = db.prepare("SELECT 'Ada' AS first, 'Bob' AS first")
+    with assert_raises(contains="No column named 'last'"):
+        _ = stmt.query[_Name]().collect()
+    # Expressions need a name.
+    stmt = db.prepare("SELECT 'Ada', 'Lovelace'")
+    with assert_raises(contains="Rename a column with `AS`"):
+        _ = stmt.query[_Name]().collect()
+    stmt = db.prepare('SELECT 1 AS x, 2 AS "X"')
+    with assert_raises(contains="matches more than one field"):
+        _ = stmt.query[_CaseClash]().collect()
+
+
+struct _Celsius(Copyable, FromSQL):
+    """Implements `FromSQL` itself, so it is read as one value rather than by field."""
+
+    var degrees: Float64
+
+    def __init__(out self, value: ValueRef) raises FromSQLError:
+        self.degrees = Float64(value) / 10
+
+
+def test_query_single_column() raises:
+    var db = open_db()
+    db.execute_batch("CREATE TABLE t (n INTEGER, s TEXT); INSERT INTO t VALUES (1, 'a'), (2, NULL), (3, 'c')")
+    var stmt = db.prepare("SELECT n FROM t WHERE n >= $1 ORDER BY n")
+    assert_equal(stmt.query[Int]([2]).collect(), [2, 3])
+    var total = 0
+    for n in stmt.query[Int]([1]):
+        total += n
+    assert_equal(total, 6)
+    assert_equal(stmt.query([1]).as_type[Int]().collect(), [1, 2, 3])
+    assert_equal(len(stmt.query[Int]([9]).collect()), 0)
+
+    stmt = db.prepare("SELECT s FROM t ORDER BY n")
+    var names = stmt.query[Optional[String]]().collect()
+    assert_equal(len(names), 3)
+    assert_equal(names[0].value(), "a")
+    assert_false(Bool(names[1]))
+    assert_equal(names[2].value(), "c")
+
+    # An array is one value.
+    stmt = db.prepare("SELECT array_agg(n ORDER BY n) FROM t")
+    assert_equal(stmt.query[List[Int]]().collect()[0], [1, 2, 3])
+
+    # So is a struct that implements `FromSQL`, whatever the column's name.
+    stmt = db.prepare("SELECT 215.0::float8 AS reading")
+    assert_equal(stmt.query[_Celsius]().collect()[0].degrees, 21.5)
+    stmt = db.prepare("SELECT '2024-01-31'::date AS day")
+    assert_equal(stmt.query[Date]().collect()[0].year(), 2024)
+
+
+def test_query_single_column_errors() raises:
+    var db = open_db()
+    var stmt = db.prepare("SELECT 1, 2")
+    with assert_raises(contains="but the query returned 2"):
+        _ = stmt.query[Int]().collect()
+    stmt = db.prepare("SELECT CASE WHEN g < 2 THEN g END FROM generate_series(1, 2) g")
+    with assert_raises(contains="value is NULL"):
+        _ = stmt.query[Int]().collect()
+    var rows = stmt.query[Int]()
+    var count = 0
+    for _ in rows:
+        count += 1
+    assert_equal(count, 1)
+    with assert_raises(contains="value is NULL"):
+        rows.raise_if_error()
 
 
 def test_exists() raises:

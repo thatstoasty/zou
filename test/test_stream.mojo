@@ -363,7 +363,7 @@ def test_stale_cached_statement() raises:
 
 def test_mapped_and_typed() raises:
     var db = open_db()
-    var sql = String("SELECT g, 'n' || g FROM generate_series(1, 5) g")
+    var sql = String("SELECT g AS id, 'n' || g AS name FROM generate_series(1, 5) g")
 
     var offset = 10
 
@@ -385,6 +385,28 @@ def test_mapped_and_typed() raises:
     var stmt = db.prepare(sql)
     with stmt.stream[Pair]() as pairs:
         assert_equal(pairs.collect()[4].id, 5)
+
+
+def test_typed() raises:
+    var db = open_db()
+    # The columns are matched once, for all chunks.
+    with db.stream[Pair]("SELECT 'n' || g AS name, g AS id FROM generate_series(1, 5) g", chunk_size=2) as pairs:
+        var last = 0
+        for pair in pairs:
+            last += 1
+            assert_equal(pair.id, last)
+            assert_equal(pair.name, String("n", last))
+        assert_equal(last, 5)
+    with db.stream[Int](SERIES, (5,), chunk_size=2) as values:
+        assert_equal(values.collect(), [1, 2, 3, 4, 5])
+    var stmt = db.prepare(SERIES)
+    with stmt.stream[Int]((3,)) as values:
+        assert_equal(values.collect(), [1, 2, 3])
+    with assert_raises(contains="No column named 'id'"):
+        with db.stream[Pair]("SELECT g, 'a' AS name FROM generate_series(1, 1000) g") as pairs:
+            for _ in pairs:
+                pass
+    _assert_usable(db)
 
 
 def _refuse_three(row: Row) raises -> Int:
@@ -433,7 +455,7 @@ def test_transaction() raises:
             sp.rollback()
             sp.commit()
         # Committing while rows are being read is refused, and does no harm.
-        var pairs = tx.stream[Pair]("SELECT x, 'a' FROM t")
+        var pairs = tx.stream[Pair]("SELECT x AS id, 'a' AS name FROM t")
         _ = pairs.next()
         with assert_raises(contains="the connection is busy"):
             tx.commit()

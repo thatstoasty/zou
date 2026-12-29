@@ -263,7 +263,7 @@ def main() raises:
     for user in stmt.query(to_user):
         print(user)
 
-    # Or by reflection: columns are assigned to fields in order
+    # Or by reflection: columns are assigned to the fields with the same names
     for user in stmt.query[User]():
         print(user)
 
@@ -286,7 +286,23 @@ A `for` loop can't raise, so a loop over mapped rows ends early if a row can't b
 
 Pass a closure that captures variables by name, as `stmt.query(transform=f)`. Without the name, the compiler takes it for the parameters.
 
-`query[T]()` fills the struct's fields in declaration order from the row's columns, so the query must return exactly one column per field. Every field must implement `FromSQL`, and the struct doesn't need a default constructor.
+`query[T]()` and `stream[T]()` fill each field of the struct from the column with the same name:
+
+- Case and column order don't matter.
+- The query must return exactly one column per field. Name expressions with `AS`, for example `count(*) AS total`. A field without a column raises a `RowTransformError`.
+- Every field must implement `FromSQL`. The struct doesn't need a default constructor.
+
+Both also accept a type that implements `FromSQL` itself, such as `Int` or `Optional[String]`, if the query returns one column:
+
+```mojo
+from zou import Connection
+
+def main() raises:
+    var db = Connection.open()
+    var stmt = db.prepare("SELECT name FROM (VALUES ('Ada'), ('Grace')) AS people (name)")
+    var names = stmt.query[String]().collect()  # List[String]
+    print(", ".join(names))  # Ada, Grace
+```
 
 ### Streaming Large Results
 

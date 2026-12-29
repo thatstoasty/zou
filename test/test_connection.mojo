@@ -133,7 +133,7 @@ def test_mapped_and_typed_rows() raises:
     assert_equal(typed[1].name, "Bob")
     assert_equal(typed[0].id, 1)
 
-    var pairs = db.prepare("SELECT id, id * 2 FROM people ORDER BY id")
+    var pairs = db.prepare("SELECT id AS a, id * 2 AS b FROM people ORDER BY id")
     for pair in pairs.query[Pair]():
         assert_equal(pair.a * 2, pair.b)
 
