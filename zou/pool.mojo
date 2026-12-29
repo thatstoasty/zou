@@ -1,6 +1,7 @@
 """Sharing connections between threads."""
 from std.ffi import c_int, external_call
 from std.memory import ArcPointer
+from std.memory.alloc import unsafe_alloc
 from zou.config import Config
 from zou.connection import Connection
 from zou.error import PostgresError, ZouError
@@ -12,47 +13,50 @@ from zou.sqlstate import SqlState
 struct _Monitor(Movable):
     """A pthreads mutex and condition variable. They must not move, so they are on the heap."""
 
+    # The methods take a `self` that they can't write to. With a `mut self`, the compiler stores these pointers again after
+    # a call, while other threads read them to lock the mutex.
+
     comptime _Words = 16
     """More than either takes on any platform: at most 64 bytes on macOS and 48 on Linux."""
 
-    var _mutex: List[UInt64]
-    var _condition: List[UInt64]
+    var _mutex: MutExternalPointer[UInt64]
+    var _condition: MutExternalPointer[UInt64]
 
     def __init__(out self):
-        self._mutex = List[UInt64](length=Self._Words, fill=0)
-        self._condition = List[UInt64](length=Self._Words, fill=0)
+        self._mutex = unsafe_alloc[UInt64](count=Self._Words)
+        self._condition = unsafe_alloc[UInt64](count=Self._Words)
         comptime Attributes = Optional[MutExternalPointer[NoneType]]
-        _ = external_call["pthread_mutex_init", c_int](self._mutex.unsafe_ptr(), Attributes(None))
-        _ = external_call["pthread_cond_init", c_int](self._condition.unsafe_ptr(), Attributes(None))
+        _ = external_call["pthread_mutex_init", c_int](self._mutex, Attributes(None))
+        _ = external_call["pthread_cond_init", c_int](self._condition, Attributes(None))
 
     def __deinit__(deinit self):
-        _ = external_call["pthread_cond_destroy", c_int](self._condition.unsafe_ptr())
-        _ = external_call["pthread_mutex_destroy", c_int](self._mutex.unsafe_ptr())
+        _ = external_call["pthread_cond_destroy", c_int](self._condition)
+        _ = external_call["pthread_mutex_destroy", c_int](self._mutex)
+        self._condition.unsafe_free()
+        self._mutex.unsafe_free()
 
-    def lock(mut self):
-        _ = external_call["pthread_mutex_lock", c_int](self._mutex.unsafe_ptr())
+    def lock(self):
+        _ = external_call["pthread_mutex_lock", c_int](self._mutex)
 
-    def unlock(mut self):
-        _ = external_call["pthread_mutex_unlock", c_int](self._mutex.unsafe_ptr())
+    def unlock(self):
+        _ = external_call["pthread_mutex_unlock", c_int](self._mutex)
 
-    def signal(mut self):
+    def signal(self):
         """Wakes up one thread that is waiting. Call it with the mutex locked."""
-        _ = external_call["pthread_cond_signal", c_int](self._condition.unsafe_ptr())
+        _ = external_call["pthread_cond_signal", c_int](self._condition)
 
-    def wait(mut self, deadline: Optional[Int64]):
+    def wait(self, deadline: Optional[Int64]):
         """Unlocks the mutex until there is a signal, or for no reason, or the time has come. Then locks it again.
 
         Args:
             deadline: When to stop, in microseconds since 1970, or None for never.
         """
         if not deadline:
-            _ = external_call["pthread_cond_wait", c_int](self._condition.unsafe_ptr(), self._mutex.unsafe_ptr())
+            _ = external_call["pthread_cond_wait", c_int](self._condition, self._mutex)
             return
         # C's `struct timespec`.
         var time: List[Int64] = [deadline.value() // 1_000_000, deadline.value() % 1_000_000 * 1000]
-        _ = external_call["pthread_cond_timedwait", c_int](
-            self._condition.unsafe_ptr(), self._mutex.unsafe_ptr(), time.unsafe_ptr()
-        )
+        _ = external_call["pthread_cond_timedwait", c_int](self._condition, self._mutex, time.unsafe_ptr())
 
 
 struct _PoolState(Movable):
