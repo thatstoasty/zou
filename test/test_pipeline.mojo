@@ -83,6 +83,41 @@ def test_error_at_the_end_of_the_block() raises:
     assert_equal(db.one_column[Int](ON_SERVER), 0)
 
 
+def test_error_in_the_commit() raises:
+    var db = _db()
+    db.execute_batch("CREATE TABLE child (x INT REFERENCES t (x) DEFERRABLE INITIALLY DEFERRED)")
+    # Each statement succeeds, and only then the server finds that it can't commit them.
+    with db.pipeline() as p:
+        _ = p.execute("INSERT INTO child VALUES (1)")
+        with assert_raises(contains="foreign_key_violation"):
+            _ = p.sync()
+        assert_false(p.failed_statement())
+        # The pipeline goes on.
+        for x in range(2, 5):
+            _ = p.execute("INSERT INTO child VALUES ($1)", (x,))
+            _ = p.execute(INSERT, (x, "parent"))
+        assert_equal(len(p.sync()), 6)
+    with assert_raises(contains="foreign_key_violation"):
+        with db.pipeline() as p:
+            _ = p.execute("INSERT INTO child VALUES (1)")
+    assert_equal(db.one_column[Int]("SELECT sum(x) FROM child"), 9)
+    # The error of a statement comes first, and is the only one.
+    with db.pipeline() as p:
+        _ = p.execute("INSERT INTO child VALUES (1)")
+        _ = p.execute("SELECT nope")
+        with assert_raises(contains="nope"):
+            _ = p.sync()
+        assert_equal(p.failed_statement().value(), 1)
+    # In a transaction, its own commit fails.
+    var tx = db.transaction()
+    with tx.pipeline() as p:
+        _ = p.execute("INSERT INTO child VALUES (1)")
+        assert_equal(len(p.sync()), 1)
+    with assert_raises(contains="foreign_key_violation"):
+        tx.commit()
+    assert_equal(db.one_column[Int](ON_SERVER), 0)
+
+
 def test_block_that_raises() raises:
     var db = _db()
     with assert_raises(contains="mine"):

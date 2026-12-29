@@ -135,7 +135,9 @@ struct _PipelineState[origin: MutOrigin](Movable):
                         self.failed = statement
                 if not queued.is_preparation:
                     statement += 1
-            self.conn[].db.end_segment()
+            var commit_error = self.conn[].db.end_segment()
+            if commit_error and not error:
+                error = ZouError(commit_error.take())
         except e:
             self.abandon()
             raise e^
@@ -271,7 +273,8 @@ struct Pipeline[origin: MutOrigin](ImplicitlyCopyable):
 
         Raises:
             PostgresError: If a statement failed. `failed_statement()` tells which one. Those before it are undone,
-                those after it were skipped, and the pipeline can still be used.
+                those after it were skipped, and the pipeline can still be used. Also if committing them failed, which
+                undoes all.
         """
         return self._state[].sync(keep_results=True)
 
@@ -279,7 +282,8 @@ struct Pipeline[origin: MutOrigin](ImplicitlyCopyable):
         """Returns which statement made the last `sync()`, or the end of the pipeline, fail.
 
         Returns:
-            Its position, as returned by `execute()`, or None if all succeeded.
+            Its position, as returned by `execute()`, or None if all succeeded. That includes a failure of the commit
+            after them, for example because of a deferred constraint.
         """
         return self._state[].failed
 

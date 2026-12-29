@@ -401,7 +401,7 @@ def main() raises:
         print(results[count].rows.next().value().get[Int](0))
 ```
 
-- **All or nothing.** The statements up to the next `sync()`, or the end of the block, take effect together. If one fails, `sync()` or the end of the block raises its error, and `failed_statement()` returns its position. If something else makes the block raise, they are undone too. In a transaction (`tx.pipeline()`), the transaction decides instead.
+- **All or nothing.** The statements up to the next `sync()`, or the end of the block, take effect together. If one fails, `sync()` or the end of the block raises its error, and `failed_statement()` returns its position, or None if only the commit failed, as with a deferred constraint. If something else makes the block raise, they are undone too. In a transaction (`tx.pipeline()`), the transaction decides instead.
 - **Without a `with` block, call `finish()`.** A pipeline that is just dropped undoes what has not been synced.
 - **Statements that repeat are prepared automatically**, up to 100 different ones.
 - **Results take up memory until `sync()`**, so call it every few thousand statements when sending a great many.

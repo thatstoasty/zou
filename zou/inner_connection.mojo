@@ -51,6 +51,7 @@ from zou.libpq.types import (
     PGRES_COPY_IN,
     PGRES_COPY_OUT,
     PGRES_EMPTY_QUERY,
+    PGRES_FATAL_ERROR,
     PGRES_PIPELINE_ABORTED,
     PGRES_PIPELINE_SYNC,
     PGRES_TUPLES_CHUNK,
@@ -662,19 +663,26 @@ struct InnerConnection(not Deinitable else "InnerConnection must be explicitly d
             return None
         return self._result(maybe)
 
-    def end_segment(mut self) raises PostgresError:
+    def end_segment(mut self) raises PostgresError -> Optional[PostgresError]:
         """Reads up to the end of a segment, discarding the results that have not been read.
+
+        Returns:
+            The error among them, if there is one. If every statement's result has been read, it is that of the commit,
+            for example because of a deferred constraint.
 
         Raises:
             PostgresError: If the connection is lost.
         """
+        var error = Optional[PostgresError](None)
         var nulls = 0
         while nulls < 2:
             if case .some(ptr) = PQgetResult(self._ptr):
                 var status = PQresultStatus(ptr)
+                if status == PGRES_FATAL_ERROR and not error:
+                    error = PostgresError.from_result(ptr)
                 PQclear(ptr)
                 if status == PGRES_PIPELINE_SYNC:
-                    return
+                    return error^
                 nulls = 0
             else:
                 nulls += 1
@@ -703,7 +711,7 @@ struct InnerConnection(not Deinitable else "InnerConnection must be explicitly d
                 # Ending the segment commits it, unless something in it fails.
                 self.pipeline_execute("", "the pipeline was abandoned by the client", [])
             self.pipeline_sync()
-            self.end_segment()
+            _ = self.end_segment()
             self.end_pipeline()
         except:
             pass  # The connection is gone.
